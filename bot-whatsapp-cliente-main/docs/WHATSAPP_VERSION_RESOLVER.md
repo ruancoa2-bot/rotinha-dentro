@@ -18,6 +18,10 @@ O cache distingue revisão consultada da revisão aceita pelo WhatsApp em `conne
 
 Não configure `WA_WEB_VERSION` com um número copiado de um log antigo ou de um exemplo. Use somente uma revisão verificada operacionalmente. Se ela receber `405`, o resolvedor a bloqueia até que a configuração manual seja removida ou substituída.
 
+## Reconexão automática
+
+`BOT_MAX_RECONNECT_ATTEMPTS=0` mantém a recuperação automática enquanto a sessão continuar válida. Quedas transitórias, erro de consulta da versão e HTTP 405 preservam o QR e as credenciais; o bot usa backoff com jitter e tenta novamente. Logout, sessão inválida ou credenciais revogadas continuam exigindo uma nova leitura do QR Code.
+
 ## Diagnóstico remoto sem autenticar WhatsApp
 
 No Shell do Render ou dentro do container em execução, execute:

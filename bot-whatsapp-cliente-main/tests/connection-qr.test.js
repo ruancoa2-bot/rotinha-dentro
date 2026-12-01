@@ -260,7 +260,27 @@ test("erro 405 preserva credenciais, invalida a revisão e tenta outra automatic
   }
 });
 
-test("reconexão usa backoff exponencial com jitter e para no limite", () => {
+test("falha inicial transitória preserva a sessão e agenda recuperação automática", async () => {
+  const { bot, authDir, directory } = createBot();
+  try {
+    fs.mkdirSync(authDir, { recursive: true });
+    fs.writeFileSync(path.join(authDir, "creds.json"), "{} ");
+    let reconnects = 0;
+    bot.connect = async () => { throw new Error("temporary DNS failure"); };
+    bot.isFatalRuntimeError = () => false;
+    bot.scheduleReconnect = () => { reconnects += 1; };
+
+    await bot.start();
+
+    assert.equal(reconnects, 1);
+    assert.equal(fs.readFileSync(path.join(authDir, "creds.json"), "utf8"), "{} ");
+    assert.equal(bot.getSnapshot().status, "error");
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("reconexão usa backoff exponencial com jitter e não abandona sessão válida", () => {
   const { bot, directory } = createBot();
   const originalSetTimeout = global.setTimeout;
   const originalRandom = Math.random;
@@ -272,13 +292,12 @@ test("reconexão usa backoff exponencial com jitter e para no limite", () => {
     };
     Math.random = () => 0.5;
 
-    for (let attempt = 0; attempt < 6; attempt += 1) bot.scheduleReconnect(false);
-    assert.deepEqual(delays.filter((delay) => delay >= 1000), [5000, 10000, 20000, 40000, 80000, 160000]);
-    bot.scheduleReconnect(false);
+    for (let attempt = 0; attempt < 7; attempt += 1) bot.scheduleReconnect(false);
+    assert.deepEqual(delays.filter((delay) => delay >= 1000), [5000, 10000, 20000, 40000, 80000, 160000, 300000]);
 
-    assert.equal(delays.filter((delay) => delay >= 1000).length, 6);
-    assert.equal(bot.getSnapshot().status, "error");
-    assert.match(bot.getSnapshot().error, /Limite de reconexão atingido/);
+    assert.equal(delays.filter((delay) => delay >= 1000).length, 7);
+    assert.equal(bot.getSnapshot().status, "reconnecting");
+    assert.equal(bot.getSnapshot().error, "");
   } finally {
     global.setTimeout = originalSetTimeout;
     Math.random = originalRandom;

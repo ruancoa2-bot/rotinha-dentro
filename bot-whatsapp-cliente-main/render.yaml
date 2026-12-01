@@ -31,7 +31,7 @@ services:
       - key: BOT_EAGER_WORKERS
         value: "true"
       - key: BOT_MAX_RECONNECT_ATTEMPTS
-        value: "6"
+        value: "0"
       - key: WA_VERSION_FETCH_TIMEOUT_MS
         value: "20000"
       - key: WA_VERSION_FETCH_MAX_ATTEMPTS

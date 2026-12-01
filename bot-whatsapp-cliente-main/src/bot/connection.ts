@@ -137,9 +137,13 @@ type MonitoringMode = "target" | "test";
 type OpeningSignal = NonNullable<RouteDispatchTimeline["openingSignal"]>;
 
 const configuredReconnectAttempts = Number.parseInt(process.env.BOT_MAX_RECONNECT_ATTEMPTS || "", 10);
-const MAX_RECONNECT_ATTEMPTS = Number.isInteger(configuredReconnectAttempts) && configuredReconnectAttempts > 0
+// Zero means keep recovering while the account remains valid. WhatsApp can
+// close a healthy companion socket for a temporary network/protocol rollover;
+// stopping after a fixed number of those closes leaves an armed customer down.
+// Explicit logout/bad-session errors still stop and require a new QR Code.
+const MAX_RECONNECT_ATTEMPTS = Number.isInteger(configuredReconnectAttempts) && configuredReconnectAttempts >= 0
   ? Math.min(20, configuredReconnectAttempts)
-  : 6;
+  : 0;
 const HIGH_PERFORMANCE_PROFILE = process.env.BOT_PERFORMANCE_PROFILE === "high"
   || (!process.env.BOT_PERFORMANCE_PROFILE && Boolean(process.env.RENDER));
 const RECONNECT_DELAY_MS = 5000;
@@ -1253,6 +1257,10 @@ export class BotService extends EventEmitter {
       this.error = this.getErrorMessage(error);
       this.setStatus("error");
       this.logger.error(this.error);
+      if (!this.stopping && !this.isFatalRuntimeError(this.error)) {
+        this.logger.warning("Conexão inicial não foi concluída. A sessão foi preservada e uma nova tentativa será feita automaticamente.");
+        this.scheduleReconnect(false);
+      }
     } finally {
       this.starting = undefined;
     }
@@ -5374,7 +5382,11 @@ export class BotService extends EventEmitter {
       this.socketProbeFailures = 0;
     };
     socket.ws?.on?.("message", activity);
-    this.removeSocketActivityListener = () => socket.ws?.off?.("message", activity);
+    socket.ws?.on?.("pong", activity);
+    this.removeSocketActivityListener = () => {
+      socket.ws?.off?.("message", activity);
+      socket.ws?.off?.("pong", activity);
+    };
   }
 
   private measureSocketRtt(): Promise<void> {
