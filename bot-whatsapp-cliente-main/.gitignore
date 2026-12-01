@@ -38,5 +38,6 @@ __pycache__/
 .env.*
 !.env.example
 .panel-password-key
+wa_web_version_cache.json*
 ocr-global-*.lock
 ocr-cpu-*.lock

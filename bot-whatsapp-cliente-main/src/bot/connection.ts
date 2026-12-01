@@ -12,7 +12,7 @@ import { combineRouteImageBatch, DetectedRouteCode, extractNeighborhoodAfterCity
 import { readRouteImageOcrWithoutBlockingSocket, warmupIsolatedOcrWorker } from "./ocrIsolated";
 import { canonicalConfiguredNeighborhood, findManualRouteCandidatesFromOcr, normalizeRegionIdentity, selectPreferredNeighborhoodFromOcr } from "./ocrNeighborhoodSelection";
 import { isCentroNeighborhood } from "../shared/neighborhoodRegion";
-import { createBoundedVersionLookup } from "./versionLookup";
+import { createWhatsAppVersionResolver, type ResolvedWhatsAppVersion } from "./versionLookup";
 import { DispatchQueueStore } from "./dispatchQueue";
 import { OcrAnalysisHistoryStore } from "./ocrAnalysisHistoryStore";
 import { RouteStore } from "./routeStore";
@@ -72,11 +72,31 @@ function loadBaileys(): Promise<void> {
   return baileysLoadPromise;
 }
 
-const lookupWhatsAppVersion = createBoundedVersionLookup(async () => {
-  const { version, isLatest } = await fetchLatestWaWebVersion();
-  if (!isLatest) throw new Error("WhatsApp Web não confirmou uma versão atual utilizável.");
-  return version;
-}, 5000, 30_000);
+let waVersionResolver: ReturnType<typeof createWhatsAppVersionResolver> | undefined;
+
+function configuredPositiveInteger(name: string, fallback: number, minimum: number, maximum: number) {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= minimum && parsed <= maximum ? parsed : fallback;
+}
+
+function getWhatsAppVersionResolver(logger: (message: string) => void) {
+  if (!waVersionResolver) {
+    waVersionResolver = createWhatsAppVersionResolver({
+      cachePath: process.env.WA_VERSION_CACHE_PATH,
+      manualVersion: process.env.WA_WEB_VERSION,
+      fetchVersion: (options) => fetchLatestWaWebVersion(options),
+      fetchTimeoutMs: configuredPositiveInteger("WA_VERSION_FETCH_TIMEOUT_MS", 20_000, 1000, 60_000),
+      maxAttempts: configuredPositiveInteger("WA_VERSION_FETCH_MAX_ATTEMPTS", 3, 1, 5),
+      cacheTtlMs: configuredPositiveInteger("WA_VERSION_CACHE_TTL_MS", 3_600_000, 0, 86_400_000),
+      maxFallbackAgeMs: configuredPositiveInteger("WA_VERSION_MAX_FALLBACK_AGE_MS", 86_400_000, 3_600_000, 604_800_000),
+      operationTimeoutMs: configuredPositiveInteger("WA_VERSION_OPERATION_TIMEOUT_MS", 65_000, 1000, 180_000),
+      logger
+    });
+  }
+  return waVersionResolver;
+}
 
 export type BotServiceOptions = {
   authDir?: string;
@@ -173,6 +193,7 @@ function triggerLabelForEvent(trigger: RouteDispatch["trigger"]) {
 
 export class BotService extends EventEmitter {
   private sock: any;
+  private selectedWhatsAppVersion?: ResolvedWhatsAppVersion;
   private status: BotStatus = "disconnected";
   private groupState: BotGroupState = "unknown";
   private groupStateRevision = 0;
@@ -1935,6 +1956,7 @@ export class BotService extends EventEmitter {
 
   private async connect() {
     const connectionId = ++this.activeConnectionId;
+    this.selectedWhatsAppVersion = undefined;
     this.qrReceivedInCurrentConnection = false;
     this.clearQrCode();
     this.estadoInicialDoGrupoCapturado = false;
@@ -2090,6 +2112,11 @@ export class BotService extends EventEmitter {
       this.setStatus("connected");
       this.addStatusEvent("connected", "WhatsApp conectado.");
       this.logger.success("WhatsApp conectado.");
+      if (this.selectedWhatsAppVersion) {
+        void getWhatsAppVersionResolver((message) => this.logger.info(message)).markAccepted(this.selectedWhatsAppVersion.version).catch((error) => {
+          this.logger.warning(`Não foi possível registrar a versão aceita pelo WhatsApp: ${this.getErrorMessage(error)}`);
+        });
+      }
 
       try {
         this.reportPendingDispatchesAfterBoot();
@@ -2158,8 +2185,15 @@ export class BotService extends EventEmitter {
       }
 
       if (statusCode === 405) {
+        if (this.selectedWhatsAppVersion) {
+          try {
+            await getWhatsAppVersionResolver((message) => this.logger.info(message)).markRejected(this.selectedWhatsAppVersion.version, "405");
+          } catch (error) {
+            this.logger.warning(`Não foi possível invalidar a versão rejeitada no cache: ${this.getErrorMessage(error)}`);
+          }
+        }
         this.failConnectionWithoutReconnect(
-          "WhatsApp recusou a negociação da conexão (código 405). A versão Web atual foi consultada e a sessão foi preservada. Verifique conectividade com web.whatsapp.com e atualize o Baileys se o erro persistir; depois use Conectar WhatsApp para tentar novamente."
+          `WhatsApp recusou a negociação da conexão (código 405)${this.selectedWhatsAppVersion ? ` com a versão ${this.selectedWhatsAppVersion.version.join(".")}` : ""}. A versão foi marcada como rejeitada, o cache utilizável foi invalidado e a sessão foi preservada. Verifique o diagnóstico da fonte oficial ou configure uma revisão previamente verificada; depois use Conectar WhatsApp para tentar novamente.`
         );
         return;
       }
@@ -5621,11 +5655,14 @@ export class BotService extends EventEmitter {
 
   private async getWhatsAppVersion() {
     await loadBaileys();
-    const version = await lookupWhatsAppVersion();
-    if (!version) {
-      throw new Error("Não foi possível consultar uma versão atual do WhatsApp Web em 5 segundos. Verifique a rede e tente conectar novamente.");
+    try {
+      this.selectedWhatsAppVersion = await getWhatsAppVersionResolver((message) => this.logger.info(message)).resolve();
+      const { version, origin, ageMs, lastAcceptedAt } = this.selectedWhatsAppVersion;
+      this.logger.info(`[WA-VERSION] selecionada versão=${version.join(".")} origem=${origin} idadeMs=${ageMs} aceitaAnteriormente=${Boolean(lastAcceptedAt)}.`);
+      return version;
+    } catch (error) {
+      throw new Error(this.getErrorMessage(error));
     }
-    return version;
   }
 
   private getDisconnectDescription(statusCode?: number, errorMessage = "") {

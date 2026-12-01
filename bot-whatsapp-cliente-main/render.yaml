@@ -32,6 +32,16 @@ services:
         value: "true"
       - key: BOT_MAX_RECONNECT_ATTEMPTS
         value: "6"
+      - key: WA_VERSION_FETCH_TIMEOUT_MS
+        value: "20000"
+      - key: WA_VERSION_FETCH_MAX_ATTEMPTS
+        value: "3"
+      - key: WA_VERSION_CACHE_TTL_MS
+        value: "3600000"
+      - key: WA_VERSION_MAX_FALLBACK_AGE_MS
+        value: "86400000"
+      - key: WA_VERSION_OPERATION_TIMEOUT_MS
+        value: "65000"
       - key: PANEL_USERS
         sync: false
       - key: PANEL_ADMIN_EMAILS

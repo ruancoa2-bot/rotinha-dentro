@@ -5,6 +5,7 @@ release
 .tmp-local-data
 users
 auth_info
+wa_web_version_cache.json*
 *.log
 bot_logs.json
 route_history.json

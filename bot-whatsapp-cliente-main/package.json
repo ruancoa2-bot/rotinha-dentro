@@ -14,6 +14,7 @@
     "electron:dev": "npm run build:main && wait-on http://127.0.0.1:5173 && node scripts/start-electron.cjs",
     "build": "tsc && vite build",
     "build:main": "tsc",
+    "diagnose:wa-version": "npm run build:main && node dist/bot/waVersionDiagnostic.js --source",
     "typecheck": "tsc --noEmit",
     "bench:operational": "npm run build:main && node scripts/benchmark-operational.cjs",
     "bench:first-relay": "npm run build:main && node scripts/benchmark-first-relay.cjs",
