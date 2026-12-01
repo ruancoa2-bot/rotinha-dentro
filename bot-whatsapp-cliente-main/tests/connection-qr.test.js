@@ -232,7 +232,7 @@ test("quedas sem código preservam a sessão e continuam reconectando", async ()
   }
 });
 
-test("erro 405 interrompe reconexão e preserva as credenciais", async () => {
+test("erro 405 preserva credenciais, invalida a revisão e tenta outra automaticamente", async () => {
   const { bot, authDir, directory } = createBot();
   try {
     fs.mkdirSync(authDir, { recursive: true });
@@ -251,10 +251,10 @@ test("erro 405 interrompe reconexão e preserva as credenciais", async () => {
 
     await bot.handleConnectionUpdate({ connection: "close", lastDisconnect: { error } }, 10);
 
-    assert.equal(reconnects, 0);
+    assert.equal(reconnects, 1);
     assert.equal(fs.readFileSync(path.join(authDir, "creds.json"), "utf8"), "{} ");
-    assert.equal(bot.getSnapshot().status, "error");
-    assert.match(bot.getSnapshot().error, /código 405/i);
+    assert.equal(bot.getSnapshot().status, "disconnected");
+    assert.equal(bot.getSnapshot().error, "");
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

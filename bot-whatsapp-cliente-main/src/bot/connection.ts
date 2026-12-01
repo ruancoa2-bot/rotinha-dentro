@@ -40,6 +40,7 @@ if (!globalThis.crypto) {
 let makeWASocket: any;
 let DisconnectReason: any;
 let fetchLatestWaWebVersion: any;
+let fetchLatestBaileysVersion: any;
 let useMultiFileAuthState: any;
 let generateMessageIDV2: any;
 let generateWAMessageFromContent: any;
@@ -58,7 +59,11 @@ function loadBaileys(): Promise<void> {
     const baileys = await importModule("@whiskeysockets/baileys");
     makeWASocket = baileys.default || baileys;
     DisconnectReason = baileys.DisconnectReason;
+    // Baileys has renamed this helper across releases. Prefer the official
+    // WhatsApp Web resolver, but keep a compatible fallback so a library
+    // update cannot turn a healthy saved session into a startup failure.
     fetchLatestWaWebVersion = baileys.fetchLatestWaWebVersion;
+    fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion;
     useMultiFileAuthState = baileys.useMultiFileAuthState;
     generateMessageIDV2 = baileys.generateMessageIDV2;
     generateWAMessageFromContent = baileys.generateWAMessageFromContent;
@@ -86,7 +91,13 @@ function getWhatsAppVersionResolver(logger: (message: string) => void) {
     waVersionResolver = createWhatsAppVersionResolver({
       cachePath: process.env.WA_VERSION_CACHE_PATH,
       manualVersion: process.env.WA_WEB_VERSION,
-      fetchVersion: (options) => fetchLatestWaWebVersion(options),
+      fetchVersion: (options) => {
+        const lookup = fetchLatestWaWebVersion || fetchLatestBaileysVersion;
+        if (typeof lookup !== "function") {
+          throw new Error("Esta versão do Baileys não expõe um resolvedor de versão do WhatsApp Web.");
+        }
+        return lookup(options);
+      },
       fetchTimeoutMs: configuredPositiveInteger("WA_VERSION_FETCH_TIMEOUT_MS", 20_000, 1000, 60_000),
       maxAttempts: configuredPositiveInteger("WA_VERSION_FETCH_MAX_ATTEMPTS", 3, 1, 5),
       cacheTtlMs: configuredPositiveInteger("WA_VERSION_CACHE_TTL_MS", 3_600_000, 0, 86_400_000),
@@ -2192,9 +2203,14 @@ export class BotService extends EventEmitter {
             this.logger.warning(`Não foi possível invalidar a versão rejeitada no cache: ${this.getErrorMessage(error)}`);
           }
         }
-        this.failConnectionWithoutReconnect(
-          `WhatsApp recusou a negociação da conexão (código 405)${this.selectedWhatsAppVersion ? ` com a versão ${this.selectedWhatsAppVersion.version.join(".")}` : ""}. A versão foi marcada como rejeitada, o cache utilizável foi invalidado e a sessão foi preservada. Verifique o diagnóstico da fonte oficial ou configure uma revisão previamente verificada; depois use Conectar WhatsApp para tentar novamente.`
+        this.logger.warning(
+          `WhatsApp recusou a negociação da conexão (código 405)${this.selectedWhatsAppVersion ? ` com a versão ${this.selectedWhatsAppVersion.version.join(".")}` : ""}. ` +
+          "A versão foi marcada como rejeitada. A sessão foi preservada e o bot buscará outra revisão automaticamente."
         );
+        this.addStatusEvent("reconnecting", "WhatsApp recusou a versão atual (405). Buscando outra versão automaticamente.");
+        // A next attempt re-runs the resolver. It avoids the rejected cache
+        // entry and remains bounded by BOT_MAX_RECONNECT_ATTEMPTS.
+        this.scheduleReconnect(false);
         return;
       }
 
