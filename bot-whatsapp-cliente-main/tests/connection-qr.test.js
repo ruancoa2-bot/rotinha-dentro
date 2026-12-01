@@ -231,3 +231,57 @@ test("quedas sem código preservam a sessão e continuam reconectando", async ()
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("erro 405 interrompe reconexão e preserva as credenciais", async () => {
+  const { bot, authDir, directory } = createBot();
+  try {
+    fs.mkdirSync(authDir, { recursive: true });
+    fs.writeFileSync(path.join(authDir, "creds.json"), "{} ");
+    bot.activeConnectionId = 10;
+    bot.isFatalRuntimeError = () => false;
+    let reconnects = 0;
+    bot.scheduleReconnect = () => { reconnects += 1; };
+    bot.sock = {
+      ev: { removeAllListeners: () => undefined },
+      end: () => undefined,
+      ws: { close: () => undefined }
+    };
+    const error = new Error("Connection Failure");
+    error.output = { statusCode: 405 };
+
+    await bot.handleConnectionUpdate({ connection: "close", lastDisconnect: { error } }, 10);
+
+    assert.equal(reconnects, 0);
+    assert.equal(fs.readFileSync(path.join(authDir, "creds.json"), "utf8"), "{} ");
+    assert.equal(bot.getSnapshot().status, "error");
+    assert.match(bot.getSnapshot().error, /código 405/i);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("reconexão usa backoff exponencial com jitter e para no limite", () => {
+  const { bot, directory } = createBot();
+  const originalSetTimeout = global.setTimeout;
+  const originalRandom = Math.random;
+  const delays = [];
+  try {
+    global.setTimeout = (_callback, delay) => {
+      delays.push(delay);
+      return { unref() {} };
+    };
+    Math.random = () => 0.5;
+
+    for (let attempt = 0; attempt < 6; attempt += 1) bot.scheduleReconnect(false);
+    assert.deepEqual(delays.filter((delay) => delay >= 1000), [5000, 10000, 20000, 40000, 80000, 160000]);
+    bot.scheduleReconnect(false);
+
+    assert.equal(delays.filter((delay) => delay >= 1000).length, 6);
+    assert.equal(bot.getSnapshot().status, "error");
+    assert.match(bot.getSnapshot().error, /Limite de reconexão atingido/);
+  } finally {
+    global.setTimeout = originalSetTimeout;
+    Math.random = originalRandom;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

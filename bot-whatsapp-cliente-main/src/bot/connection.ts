@@ -39,7 +39,7 @@ if (!globalThis.crypto) {
 
 let makeWASocket: any;
 let DisconnectReason: any;
-let fetchLatestBaileysVersion: any;
+let fetchLatestWaWebVersion: any;
 let useMultiFileAuthState: any;
 let generateMessageIDV2: any;
 let generateWAMessageFromContent: any;
@@ -58,7 +58,7 @@ function loadBaileys(): Promise<void> {
     const baileys = await importModule("@whiskeysockets/baileys");
     makeWASocket = baileys.default || baileys;
     DisconnectReason = baileys.DisconnectReason;
-    fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion;
+    fetchLatestWaWebVersion = baileys.fetchLatestWaWebVersion;
     useMultiFileAuthState = baileys.useMultiFileAuthState;
     generateMessageIDV2 = baileys.generateMessageIDV2;
     generateWAMessageFromContent = baileys.generateWAMessageFromContent;
@@ -73,9 +73,10 @@ function loadBaileys(): Promise<void> {
 }
 
 const lookupWhatsAppVersion = createBoundedVersionLookup(async () => {
-  const { version } = await fetchLatestBaileysVersion();
+  const { version, isLatest } = await fetchLatestWaWebVersion();
+  if (!isLatest) throw new Error("WhatsApp Web não confirmou uma versão atual utilizável.");
   return version;
-});
+}, 5000, 30_000);
 
 export type BotServiceOptions = {
   authDir?: string;
@@ -104,11 +105,14 @@ export type DispatchRaceEvent = { clientEmail: string; groupKey: string; eventDe
 type MonitoringMode = "target" | "test";
 type OpeningSignal = NonNullable<RouteDispatchTimeline["openingSignal"]>;
 
-const MAX_RECONNECT_ATTEMPTS = 0;
+const configuredReconnectAttempts = Number.parseInt(process.env.BOT_MAX_RECONNECT_ATTEMPTS || "", 10);
+const MAX_RECONNECT_ATTEMPTS = Number.isInteger(configuredReconnectAttempts) && configuredReconnectAttempts > 0
+  ? Math.min(20, configuredReconnectAttempts)
+  : 6;
 const HIGH_PERFORMANCE_PROFILE = process.env.BOT_PERFORMANCE_PROFILE === "high"
   || (!process.env.BOT_PERFORMANCE_PROFILE && Boolean(process.env.RENDER));
-const RECONNECT_DELAY_MS = 3500;
-const MAX_RECONNECT_DELAY_MS = 30000;
+const RECONNECT_DELAY_MS = 5000;
+const MAX_RECONNECT_DELAY_MS = 300000;
 const HEALTH_CHECK_INTERVAL_MS = 25000;
 const DEFAULT_KEEP_ALIVE_INTERVAL_MS = 300000;
 const RACE_KEEP_ALIVE_INTERVAL_MS = HIGH_PERFORMANCE_PROFILE ? 5000 : 10000;
@@ -2153,6 +2157,13 @@ export class BotService extends EventEmitter {
         return;
       }
 
+      if (statusCode === 405) {
+        this.failConnectionWithoutReconnect(
+          "WhatsApp recusou a negociação da conexão (código 405). A versão Web atual foi consultada e a sessão foi preservada. Verifique conectividade com web.whatsapp.com e atualize o Baileys se o erro persistir; depois use Conectar WhatsApp para tentar novamente."
+        );
+        return;
+      }
+
       if (this.isRestartRequired(statusCode, errorMessage)) {
         this.reconnectAttempts = 0;
         this.unknownDisconnects = 0;
@@ -2393,9 +2404,15 @@ export class BotService extends EventEmitter {
         ? `Tentativa de reconexão ${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}.`
         : `Tentativa de reconexão ${this.reconnectAttempts}.`
     );
-    const backoffMs = forceNewQr
-      ? 500
-      : Math.min(MAX_RECONNECT_DELAY_MS, RECONNECT_DELAY_MS + Math.max(0, this.reconnectAttempts - 1) * 2500);
+    const exponentialDelay = Math.min(
+      MAX_RECONNECT_DELAY_MS,
+      RECONNECT_DELAY_MS * (2 ** Math.max(0, this.reconnectAttempts - 1))
+    );
+    const jitter = 0.8 + Math.random() * 0.4;
+    const backoffMs = Math.round(exponentialDelay * jitter);
+    this.logger.info(
+      `Próxima tentativa de reconexão em ${Math.round(backoffMs / 1000)}s${forceNewQr ? " (novo QR)" : ""}.`
+    );
     this.reconnectTimer = setTimeout(() => {
       if (this.stopping) return;
       this.connect().catch((error) => {
@@ -5603,16 +5620,12 @@ export class BotService extends EventEmitter {
   }
 
   private async getWhatsAppVersion() {
-    try {
-      await loadBaileys();
-      const version = await lookupWhatsAppVersion();
-      return version;
-    } catch (error) {
-      this.logger.warning(
-        `Não foi possível consultar a versão mais recente do WhatsApp Web: ${this.getErrorMessage(error)}`
-      );
-      return undefined;
+    await loadBaileys();
+    const version = await lookupWhatsAppVersion();
+    if (!version) {
+      throw new Error("Não foi possível consultar uma versão atual do WhatsApp Web em 5 segundos. Verifique a rede e tente conectar novamente.");
     }
+    return version;
   }
 
   private getDisconnectDescription(statusCode?: number, errorMessage = "") {

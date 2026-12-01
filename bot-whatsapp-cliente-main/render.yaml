@@ -30,6 +30,8 @@ services:
         value: high
       - key: BOT_EAGER_WORKERS
         value: "true"
+      - key: BOT_MAX_RECONNECT_ATTEMPTS
+        value: "6"
       - key: PANEL_USERS
         sync: false
       - key: PANEL_ADMIN_EMAILS
