@@ -524,7 +524,7 @@ function RouteSidePanel({
               <dt>RTT do socket</dt><dd>{formatMs(route.dispatchTimeline.socketRttMs)}</dd>
               <dt>Tempo desde o último tráfego</dt><dd>{formatMs(route.dispatchTimeline.socketIdleMs)}</dd>
               <dt>Verificações sem resposta</dt><dd>{route.dispatchTimeline.socketProbeFailures ?? "Não registrado"}</dd>
-              <dt>Recuperações preventivas da conexão</dt><dd>{route.dispatchTimeline.socketRecoveryCount ?? "Não registrado"}</dd>
+              <dt>Alertas preventivos do socket</dt><dd>{route.dispatchTimeline.socketRecoveryCount ?? "Não registrado"}</dd>
               <dt>Leitura de chaves</dt><dd>{formatMs(route.dispatchTimeline.signalKeyReadMs)} ({route.dispatchTimeline.signalKeyReadOps || 0} operação(ões))</dd>
               <dt>Gravação de chaves</dt><dd>{formatMs(route.dispatchTimeline.signalKeyWriteMs)} ({route.dispatchTimeline.signalKeyWriteOps || 0} operação(ões))</dd>
               <dt>Coordenação do primeiro envio</dt><dd>{formatMs(route.dispatchTimeline.coordinationWaitMs)}</dd>

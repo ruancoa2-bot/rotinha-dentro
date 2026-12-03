@@ -87,17 +87,17 @@ test("verificações concorrentes do socket compartilham ping e ignoram resposta
   assert.equal(bot.socketProbeFailures, 0); assert.equal(bot.lastSocketRttMs, 42);
 });
 
-test("três falhas com conexão silenciosa recuperam o socket sem apagar rota ou desarmar", async t => {
-  const bot = fixture(t); let recoveries = 0;
+test("quiet socket probes keep the connection open", async t => {
+  const bot = fixture(t); let socketCloses = 0;
   bot.pendingOcrMessages = ["Cliente D-16"];
   bot.lastSocketActivityAt = Date.now() - 60_000;
   bot.sock.generateMessageTag = () => "probe";
   bot.sock.query = async () => { throw new Error("no response"); };
-  bot.sock.end = error => { assert.equal(error.output.statusCode, 408); recoveries++; };
+  bot.sock.end = () => { socketCloses++; };
   await bot.measureSocketRtt(); await bot.measureSocketRtt();
-  assert.equal(recoveries, 0);
+  assert.equal(socketCloses, 0);
   await bot.measureSocketRtt(); await bot.measureSocketRtt();
-  assert.equal(recoveries, 1); assert.equal(bot.socketRecoveryCount, 1);
+  assert.equal(socketCloses, 0); assert.equal(bot.socketRecoveryCount, 1);
   assert.deepEqual(bot.pendingOcrMessages, ["Cliente D-16"]); assert.equal(bot.monitoringEnabled, true);
 });
 
@@ -160,10 +160,11 @@ test("conexão nova aquece sessões sem esperar descoberta pendente da conexão 
   assert.deepEqual(bot.warmedGroupDeviceJids, ["123:2@s.whatsapp.net"]);
 });
 
-test("recuperação trata rejeição assíncrona do encerramento sem derrubar o worker", async t => {
+test("passive probe recovery never closes an open socket", async t => {
   const bot = fixture(t);
   bot.lastSocketActivityAt = Date.now() - 60_000; bot.socketProbeFailures = 3;
-  bot.sock.end = async () => { throw new Error("fixture close failure"); };
+  let ends = 0;
+  bot.sock.end = async () => { ends++; };
   bot.recoverUnresponsiveSocket(bot.sock); await tick();
-  assert.ok(bot.logger.all().some(entry => entry.message.includes("fixture close failure")));
+  assert.equal(ends, 0);
 });

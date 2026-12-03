@@ -327,6 +327,7 @@ export class BotService extends EventEmitter {
   private targetSimulationCycles = new Set<number>();
   private autoClearInvalidSession = false;
   private clearedInvalidSessionInCurrentRun = false;
+  private authWasRegistered = false;
   private groupMetadataCache = new Map<string, any>();
   private socketAllowedGroupJids = new Set<string>();
   private currentUserInTargetGroup = false;
@@ -2020,6 +2021,7 @@ export class BotService extends EventEmitter {
     }
     if (this.stopping || connectionId !== this.activeConnectionId) return;
     const { state, saveCreds } = authSession;
+    this.authWasRegistered = Boolean(state.creds?.registered);
     this.saveCredsNow = saveCreds;
     const version = await this.getWhatsAppVersion();
     if (this.stopping || connectionId !== this.activeConnectionId) return;
@@ -2053,7 +2055,10 @@ export class BotService extends EventEmitter {
     this.installPreparedSenderKeys(this.sock);
     this.trackSocketActivity(this.sock);
 
-    this.sock.ev.on("creds.update", () => this.scheduleCredsSave());
+    this.sock.ev.on("creds.update", () => {
+      this.authWasRegistered ||= Boolean(state.creds?.registered);
+      this.scheduleCredsSave();
+    });
     this.sock.ev.on("connection.update", (update: any) => {
       void this.handleConnectionUpdate(update, connectionId).catch((error) => {
         if (connectionId !== this.activeConnectionId || this.stopping) return;
@@ -2122,6 +2127,7 @@ export class BotService extends EventEmitter {
     }
 
     if (connection === "open") {
+      this.authWasRegistered = true;
       this.unknownDisconnects = 0;
       this.reconnectAttempts = 0;
       this.consecutiveHealthCheckFailures = 0;
@@ -2240,6 +2246,15 @@ export class BotService extends EventEmitter {
 
       if (this.isQrRefAttemptLimit(statusCode, errorMessage)) {
         this.qrRefAttemptResets += 1;
+        if (this.authWasRegistered) {
+          this.logger.warning(
+            "WhatsApp reported QR expiry for a previously paired account. " +
+            "Preservei as credenciais e vou reconectar sem exigir novo QR."
+          );
+          this.addStatusEvent("reconnecting", "Paired session preserved after QR expiry notice.");
+          this.scheduleReconnect(false);
+          return;
+        }
         this.logger.warning(
           `QR Code expirou antes da leitura (${this.qrRefAttemptResets}x). Limpando tentativa parcial e gerando um QR novo.`
         );
@@ -2250,7 +2265,7 @@ export class BotService extends EventEmitter {
       }
 
       if (this.isInvalidSession(statusCode, errorMessage)) {
-        if (this.autoClearInvalidSession && !this.clearedInvalidSessionInCurrentRun) {
+        if (this.isExplicitLogout(statusCode, errorMessage) && this.autoClearInvalidSession && !this.clearedInvalidSessionInCurrentRun) {
           this.clearedInvalidSessionInCurrentRun = true;
           this.logger.warning(
             `Sessão inválida ou logout detectado (${statusCode || "sem código"}). Limpando auth_info e gerando QR novo.`
@@ -2260,6 +2275,14 @@ export class BotService extends EventEmitter {
           this.unknownDisconnects = 0;
           this.clearQrCode();
           this.scheduleReconnect(true);
+          return;
+        }
+
+        if (!this.isExplicitLogout(statusCode, errorMessage)) {
+          this.logger.error("WhatsApp rejeitou a sessao sem confirmar logout. Credenciais preservadas para evitar QR por erro transitorio.");
+          this.failConnectionWithoutReconnect(
+            `O WhatsApp rejeitou a sessao (${statusCode || "sem codigo"}), sem confirmar logout. As credenciais foram preservadas; tente reconectar antes de limpar a sessao.`
+          );
           return;
         }
 
@@ -5431,25 +5454,18 @@ export class BotService extends EventEmitter {
 
   private recoverUnresponsiveSocket(socket: any) {
     const now = Date.now();
-    // A slow response alone is not a dead connection. Require repeated probe
-    // failures AND no incoming traffic, and never reconnect during a race/OCR.
+    // Passive IQ probes are diagnostic only. Baileys websocket keepalive owns
+    // transport recovery; ending a live socket here can cause needless drops.
     if (process.env.BOT_SOCKET_WATCHDOG === "false" || this.sock !== socket || this.stopping || this.status !== "connected"
       || this.socketProbeFailures < 3 || !this.lastSocketActivityAt || now - this.lastSocketActivityAt < 45_000
       || this.groupState !== "closed" || this.criticalDispatchInProgress || this.activeSendCycle
       || this.processingImageIds.size || this.ocrRouteSelection.status === "analyzing"
       || now - this.lastOpeningSignalAt < 15_000
-      || (this.lastSocketRecoveryAt && now - this.lastSocketRecoveryAt < 300_000)
-      || typeof socket.end !== "function") return;
+      || (this.lastSocketRecoveryAt && now - this.lastSocketRecoveryAt < 300_000)) return;
     this.lastSocketRecoveryAt = now;
     this.socketRecoveryCount++;
-    this.logger.warning("Conexão sem tráfego e com três verificações sem resposta. Recuperando o socket e preservando as rotas preparadas.");
-    try {
-      void Promise.resolve(socket.end(new Boom("Conexão sem resposta nas verificações preventivas.", { statusCode: 408 })))
-        .catch(error => this.logger.warning(`Não consegui recuperar o socket sem resposta: ${this.getErrorMessage(error)}.`));
-    }
-    catch (error) { this.logger.warning(`Não consegui recuperar o socket sem resposta: ${this.getErrorMessage(error)}.`); }
+    this.logger.warning("Three passive probes failed in a quiet group. Keeping the socket open; WhatsApp keepalive owns transport recovery.");
   }
-
   private getReadinessChecks(): BotReadinessCheck[] {
     const config = this.configStore.load();
     const activeGroup = this.getActiveMonitoringGroup(config);
@@ -5594,6 +5610,13 @@ export class BotService extends EventEmitter {
   private isRestartRequired(statusCode?: number, errorMessage = "") {
     const normalizedMessage = errorMessage.toLowerCase();
     return statusCode === DisconnectReason?.restartRequired || statusCode === 515 || normalizedMessage.includes("restart required");
+  }
+
+  private isExplicitLogout(statusCode?: number, errorMessage = "") {
+    const normalizedMessage = errorMessage.toLowerCase();
+    return statusCode === DisconnectReason?.loggedOut ||
+      normalizedMessage.includes("logged out") ||
+      normalizedMessage.includes("logged-out");
   }
 
   private isConnectionConflict(statusCode?: number, errorMessage = "") {
@@ -5774,6 +5797,7 @@ export class BotService extends EventEmitter {
       if (fs.existsSync(this.authDir)) {
         fs.rmSync(this.authDir, { recursive: true, force: true });
       }
+      this.authWasRegistered = false;
     } catch (error) {
       this.logger.error(`Erro ao apagar auth: ${this.getErrorMessage(error)}`);
     }

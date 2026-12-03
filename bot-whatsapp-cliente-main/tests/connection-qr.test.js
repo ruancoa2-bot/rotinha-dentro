@@ -232,6 +232,97 @@ test("quedas sem código preservam a sessão e continuam reconectando", async ()
   }
 });
 
+test("explicit WhatsApp logout is the only automatic auth reset", async () => {
+  const { bot, authDir, directory } = createBot();
+  try {
+    fs.mkdirSync(authDir, { recursive: true });
+    fs.writeFileSync(path.join(authDir, "creds.json"), '{"registered":true}');
+    bot.autoClearInvalidSession = true;
+    bot.authWasRegistered = true;
+    bot.activeConnectionId = 20;
+    bot.isFatalRuntimeError = () => false;
+    let reconnect;
+    bot.scheduleReconnect = (freshQr) => { reconnect = freshQr; };
+    bot.sock = { ev: { removeAllListeners: () => undefined }, end: () => undefined, ws: { close: () => undefined } };
+    const error = new Error("logged out");
+    error.output = { statusCode: 401 };
+
+    await bot.handleConnectionUpdate({ connection: "close", lastDisconnect: { error } }, 20);
+
+    assert.equal(fs.existsSync(path.join(authDir, "creds.json")), false);
+    assert.equal(bot.authWasRegistered, false);
+    assert.equal(reconnect, true);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+test("bad session preserves paired credentials instead of forcing a new QR", async () => {
+  const { bot, authDir, directory } = createBot();
+  try {
+    fs.mkdirSync(authDir, { recursive: true });
+    fs.writeFileSync(path.join(authDir, "creds.json"), '{"registered":true}');
+    bot.autoClearInvalidSession = true;
+    bot.authWasRegistered = true;
+    bot.activeConnectionId = 21;
+    bot.isFatalRuntimeError = () => false;
+    bot.sock = { ev: { removeAllListeners: () => undefined }, end: () => undefined, ws: { close: () => undefined } };
+    const error = new Error("bad session");
+    error.output = { statusCode: 500 };
+
+    await bot.handleConnectionUpdate({ connection: "close", lastDisconnect: { error } }, 21);
+
+    assert.equal(fs.existsSync(path.join(authDir, "creds.json")), true);
+    assert.equal(bot.status, "error");
+    assert.match(bot.error, /credenciais foram preservadas/i);
+    assert.equal(bot.authWasRegistered, true);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("QR attempt timeout preserves a session already paired", async () => {
+  const { bot, authDir, directory } = createBot();
+  try {
+    fs.mkdirSync(authDir, { recursive: true });
+    fs.writeFileSync(path.join(authDir, "creds.json"), '{"registered":true}');
+    bot.authWasRegistered = true;
+    bot.activeConnectionId = 22;
+    bot.isFatalRuntimeError = () => false;
+    let reconnect;
+    bot.scheduleReconnect = (freshQr) => { reconnect = freshQr; };
+    bot.sock = { ev: { removeAllListeners: () => undefined }, end: () => undefined, ws: { close: () => undefined } };
+    const error = new Error("QR refs attempts ended");
+    error.output = { statusCode: 408 };
+
+    await bot.handleConnectionUpdate({ connection: "close", lastDisconnect: { error } }, 22);
+
+    assert.equal(fs.existsSync(path.join(authDir, "creds.json")), true);
+    assert.equal(reconnect, false);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("passive socket probe failures never close a live websocket", () => {
+  const { bot, directory } = createBot();
+  try {
+    let ends = 0;
+    const socket = { end: () => { ends += 1; } };
+    bot.sock = socket;
+    bot.status = "connected";
+    bot.groupState = "closed";
+    bot.socketProbeFailures = 3;
+    bot.lastSocketActivityAt = Date.now() - 60_000;
+    bot.lastOpeningSignalAt = 0;
+
+    bot.recoverUnresponsiveSocket(socket);
+
+    assert.equal(ends, 0);
+    assert.equal(bot.status, "connected");
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
 test("erro 405 preserva credenciais, invalida a revisão e tenta outra automaticamente", async () => {
   const { bot, authDir, directory } = createBot();
   try {
