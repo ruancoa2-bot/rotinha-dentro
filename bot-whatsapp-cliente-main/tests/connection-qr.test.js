@@ -280,6 +280,32 @@ test("bad session preserves paired credentials instead of forcing a new QR", asy
   }
 });
 
+test("unclassified stream error mapped to 500 keeps reconnecting with saved auth", async () => {
+  const { bot, authDir, directory } = createBot();
+  try {
+    fs.mkdirSync(authDir, { recursive: true });
+    fs.writeFileSync(path.join(authDir, "creds.json"), '{"registered":true}');
+    bot.autoClearInvalidSession = true;
+    bot.authWasRegistered = true;
+    bot.activeConnectionId = 23;
+    bot.isFatalRuntimeError = () => false;
+    let reconnect;
+    bot.scheduleReconnect = (freshQr) => { reconnect = freshQr; };
+    bot.sock = { ev: { removeAllListeners: () => undefined }, end: () => undefined, ws: { close: () => undefined } };
+    const error = new Error("Stream Errored (unknown)");
+    error.output = { statusCode: 500 };
+
+    await bot.handleConnectionUpdate({ connection: "close", lastDisconnect: { error } }, 23);
+
+    assert.equal(bot.isInvalidSession(500, error.message), false);
+    assert.equal(fs.existsSync(path.join(authDir, "creds.json")), true);
+    assert.equal(reconnect, false);
+    assert.notEqual(bot.status, "error");
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("QR attempt timeout preserves a session already paired", async () => {
   const { bot, authDir, directory } = createBot();
   try {

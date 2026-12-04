@@ -5596,11 +5596,11 @@ export class BotService extends EventEmitter {
 
     return [
       DisconnectReason?.loggedOut,
-      DisconnectReason?.badSession,
       DisconnectReason?.multideviceMismatch
     ].filter((code): code is number => typeof code === "number").includes(statusCode as number) ||
       normalizedMessage.includes("logged out") ||
       normalizedMessage.includes("bad session") ||
+      /bad[\s_-]?session/.test(normalizedMessage) ||
       normalizedMessage.includes("multidevice mismatch") ||
       normalizedMessage.includes("invalid session") ||
       normalizedMessage.includes("session invalid") ||
