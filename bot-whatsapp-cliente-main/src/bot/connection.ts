@@ -177,6 +177,7 @@ const MAX_DISPATCH_PRIORITY_LEVEL = 5;
 const MAX_OUTGOING_MESSAGES = 2;
 const ROUTE_IMAGE_BATCH_QUIET_MS = 75;
 const ROUTE_IMAGE_BATCH_MAX = 12;
+const ROUTE_IMAGE_RECONNECT_WAIT_MS = 1_000;
 const WARMUP_MESSAGE_COUNT = 15;
 // Maior que o keep-alive crítico (5s), evitando reconstrução no exato evento de abertura.
 const NOT_ACCEPTABLE_ALERT_THRESHOLD = 3;
@@ -2606,17 +2607,20 @@ export class BotService extends EventEmitter {
     for (const msg of messages || []) {
       if (!msg?.message || !msg.key?.remoteJid) continue;
       if (msg.key.remoteJid !== activeGroup.jid) continue;
+      const content = unwrapWhatsAppMessageContent(msg.message);
+      const isRouteImage = isWhatsAppImageContent(content);
 
-      if (this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr" && msg.message.imageMessage) {
-        this.logger.info("Imagem recebida no grupo alvo. Conferindo bairros preferidos e gaiolas na mesma linha.");
+      if (this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr" && isRouteImage) {
+        this.logger.info(`Imagem recebida no grupo alvo (${String(msg.key.id || "sem ID")}, tipo ${content.imageMessage ? "foto" : "arquivo de imagem"}). Conferindo bairros preferidos e gaiolas na mesma linha.`);
         this.scheduleRouteImageProcessing(msg, activeGroup.jid);
       }
 
       const texto =
-        msg.message.conversation ||
-        msg.message.extendedTextMessage?.text ||
-        msg.message.imageMessage?.caption ||
-        msg.message.videoMessage?.caption ||
+        content.conversation ||
+        content.extendedTextMessage?.text ||
+        content.imageMessage?.caption ||
+        content.documentMessage?.caption ||
+        content.videoMessage?.caption ||
         "";
 
       if (!texto) {
@@ -2711,6 +2715,11 @@ export class BotService extends EventEmitter {
     if (this.routeImageBatchTimer) clearTimeout(this.routeImageBatchTimer);
     const flush = () => {
       this.routeImageBatchTimer = undefined;
+      if (!this.canProcessRouteImageBatch()) {
+        this.routeImageBatchTimer = setTimeout(flush, ROUTE_IMAGE_RECONNECT_WAIT_MS);
+        this.routeImageBatchTimer.unref?.();
+        return;
+      }
       if (this.routeImageBatchProcessing || this.activeSendCycle) {
         this.routeImageBatchTimer = setTimeout(flush, ROUTE_IMAGE_BATCH_QUIET_MS);
         return;
@@ -2744,6 +2753,14 @@ export class BotService extends EventEmitter {
     if (this.routeImageBatchTimer || this.routeImageBatchProcessing || !this.pendingRouteImageBatch.length) return;
     this.routeImageBatchTimer = setTimeout(() => {
       this.routeImageBatchTimer = undefined;
+      if (!this.canProcessRouteImageBatch()) {
+        this.routeImageBatchTimer = setTimeout(() => {
+          this.routeImageBatchTimer = undefined;
+          this.schedulePendingRouteImageBatch();
+        }, ROUTE_IMAGE_RECONNECT_WAIT_MS);
+        this.routeImageBatchTimer.unref?.();
+        return;
+      }
       if (this.activeSendCycle) { this.schedulePendingRouteImageBatch(); return; }
       const batch = this.pendingRouteImageBatch.splice(0, ROUTE_IMAGE_BATCH_MAX);
       const sequence = ++this.latestRouteImageSequence;
@@ -2754,6 +2771,10 @@ export class BotService extends EventEmitter {
         this.schedulePendingRouteImageBatch();
       }).catch((error) => this.logger.warning(`Falha ao concluir análise da imagem: ${this.getErrorMessage(error)}`));
     }, this.criticalDispatchInProgress ? 3000 : ROUTE_IMAGE_BATCH_QUIET_MS);
+  }
+
+  private canProcessRouteImageBatch() {
+    return this.monitoringEnabled && this.status === "connected" && Boolean(this.sock) && this.sock?.ws?.isOpen !== false;
   }
 
   private async downloadRouteImage(message: unknown, socket: any): Promise<Buffer> {
@@ -5945,6 +5966,29 @@ export class BotService extends EventEmitter {
   private normalizePhone(value: string) {
     return String(value || "").split("@")[0].split(":")[0].replace(/\D/g, "");
   }
+}
+
+function unwrapWhatsAppMessageContent(message: any) {
+  let content = message;
+  const seen = new Set<any>();
+  for (let depth = 0; depth < 8 && content && !seen.has(content); depth += 1) {
+    seen.add(content);
+    const nested = content.ephemeralMessage?.message
+      || content.viewOnceMessage?.message
+      || content.viewOnceMessageV2?.message
+      || content.viewOnceMessageV2Extension?.message
+      || content.documentWithCaptionMessage?.message
+      || content.editedMessage?.message;
+    if (!nested || nested === content) break;
+    content = nested;
+  }
+  return content || {};
+}
+
+function isWhatsAppImageContent(content: any) {
+  if (content?.imageMessage) return true;
+  const mimeType = String(content?.documentMessage?.mimetype || "").toLowerCase();
+  return mimeType.startsWith("image/");
 }
 
 function roundMetric(value: number) {

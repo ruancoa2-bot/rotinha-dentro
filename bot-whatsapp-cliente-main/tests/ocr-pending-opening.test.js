@@ -46,6 +46,47 @@ function createPendingBot(t, mode = "manual") {
   return { bot, sends, ack, option };
 }
 
+test("imagens do grupo sao detectadas mesmo encapsuladas pelo WhatsApp", async t => {
+  const { bot } = createPendingBot(t);
+  const queued = [];
+  bot.scheduleRouteImageProcessing = (message, groupJid) => queued.push({ message, groupJid });
+  const image = { url: "https://media.test/image", mimetype: "image/jpeg" };
+  const messages = [
+    { key: { remoteJid: "grupo@g.us", id: "foto-normal" }, message: { imageMessage: image } },
+    { key: { remoteJid: "grupo@g.us", id: "foto-temporaria" }, message: { ephemeralMessage: { message: { imageMessage: image } } } },
+    { key: { remoteJid: "grupo@g.us", id: "foto-uma-vez" }, message: { viewOnceMessageV2: { message: { imageMessage: image } } } },
+    { key: { remoteJid: "grupo@g.us", id: "arquivo-imagem" }, message: { documentMessage: { mimetype: "image/jpeg", caption: "rota" } } }
+  ];
+
+  await bot.handleMessages(messages, 5);
+
+  assert.deepEqual(queued.map(item => item.message.key.id), ["foto-normal", "foto-temporaria", "foto-uma-vez", "arquivo-imagem"]);
+  assert.ok(queued.every(item => item.groupJid === "grupo@g.us"));
+});
+
+test("imagem recebida durante reconexao fica na fila ate o socket voltar", async t => {
+  const { bot } = createPendingBot(t);
+  const processed = [];
+  bot.status = "reconnecting";
+  bot.sock = undefined;
+  bot.pendingRouteImageBatch = [{
+    msg: { key: { id: "foto-durante-troca-de-rede" }, message: { ephemeralMessage: { message: { imageMessage: {} } } } },
+    groupJid: "grupo@g.us",
+    messageId: "foto-durante-troca-de-rede"
+  }];
+  bot.processingImageIds.add("foto-durante-troca-de-rede");
+  bot.processRouteImageBatch = async batch => { processed.push(batch.map(item => item.messageId)); };
+  bot.schedulePendingRouteImageBatch();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(processed.length, 0);
+
+  bot.sock = { ws: { isOpen: true } };
+  bot.status = "connected";
+  await new Promise(resolve => setTimeout(resolve, 1_200));
+
+  assert.deepEqual(processed, [["foto-durante-troca-de-rede"]]);
+});
+
 test("rota confirmada dispara na abertura mesmo sem ter recebido o fechamento anterior", async t => {
   const { bot, sends, ack } = createPendingBot(t);
   const receivedAt = Date.now() - 12;
