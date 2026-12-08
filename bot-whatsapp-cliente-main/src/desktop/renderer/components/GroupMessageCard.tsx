@@ -2,7 +2,7 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, MapPin, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import { BotConfig, BotGroup, MonitoredRoute } from "../../../shared/types";
-import { isCentroNeighborhood } from "../../../shared/neighborhoodRegion";
+import { supportsNeighborhoodRegion } from "../../../shared/neighborhoodRegion";
 import { uiText } from "../uiText";
 import { getEnabledNeighborhoodPreferences, getNeighborhoodPreferences, moveNeighborhoodPreference as moveRoute, neighborhoodPreferenceLabel, normalizeNeighborhoodPreferences as normalizeMonitoredRoutes } from "../neighborhoodPreferences";
 
@@ -118,7 +118,7 @@ export function GroupMessageCard({ kind, targetMode = "manual", config, groups, 
   const activePreferences = getEnabledNeighborhoodPreferences(nextPreferences);
   const hasIncompletePreference = monitoredRoutes.some((route) => !route.bairro.trim());
   const hasIncompleteCondition = monitoredRoutes.some((route) => route.conditionMetric && !(Number(route.conditionMax) > 0));
-  const hasIncompleteRegion = monitoredRoutes.some((route) => isCentroNeighborhood(route.bairro) && route.regiao !== undefined && !route.regiao.trim());
+  const hasIncompleteRegion = monitoredRoutes.some((route) => supportsNeighborhoodRegion(route.bairro) && route.regiao !== undefined && !route.regiao.trim());
   const hasMessageSettings = isImageTarget ? nextPreferences.length > 0 && !hasIncompletePreference && !hasIncompleteCondition && !hasIncompleteRegion : parseCodes(codes).length > 0;
 
   useEffect(() => {
@@ -197,14 +197,15 @@ export function GroupMessageCard({ kind, targetMode = "manual", config, groups, 
     .slice(0, 12);
 
   const editingRegion = editingRegionIndex !== undefined ? monitoredRoutes[editingRegionIndex] : undefined;
+  const editingNeighborhood = editingRegion?.bairro.trim() || "bairro";
   const regionDialog = editingRegion ? (
     <div className="modal-backdrop region-editor-backdrop" role="presentation">
       <section className="region-editor-dialog" role="dialog" aria-modal="true" aria-labelledby="region-editor-title">
         <div className="sheet-heading">
-          <div><p className="panel-label">Preferência {editingRegionIndex! + 1}</p><h2 id="region-editor-title">Região do Centro</h2></div>
+          <div><p className="panel-label">Preferência {editingRegionIndex! + 1}</p><h2 id="region-editor-title">{`Regi\u00e3o de ${editingNeighborhood}`}</h2></div>
           <button className="icon-button" aria-label="Fechar edição de região" type="button" onClick={() => setEditingRegionIndex(undefined)}><X size={20} /></button>
         </div>
-        <p>Esta conferência só vale para Centro. Os outros bairros seguem a leitura normal.</p>
+        <p>{`Esta confer\u00eancia s\u00f3 vale para ${editingNeighborhood}. Os outros bairros seguem a leitura normal.`}</p>
         <label>
           Região que o bot pode aceitar
           <select
@@ -219,11 +220,11 @@ export function GroupMessageCard({ kind, targetMode = "manual", config, groups, 
           </select>
         </label>
         {regionDraft !== undefined && !regionChoices.includes(regionDraft) ? (
-          <input aria-label={`Região da preferência ${editingRegionIndex! + 1}`} maxLength={200} value={regionDraft} placeholder="Ex.: Campos - Tamandaré" onChange={(event) => setRegionDraft(event.target.value)} />
+          <input aria-label={`Região da preferência ${editingRegionIndex! + 1}`} maxLength={200} value={regionDraft} placeholder={`Ex.: Campos - ${editingNeighborhood}`} onChange={(event) => setRegionDraft(event.target.value)} />
         ) : null}
         <div className="region-editor-summary">
-          <strong>{regionDraft ? `Centro · ${regionDraft}` : "Centro de qualquer região"}</strong>
-          <span>{regionDraft ? "O Centro de outras regiões será descartado. A região precisa estar legível na mesma linha da gaiola." : "Sem restrição: qualquer Centro poderá participar da escolha."}</span>
+          <strong>{regionDraft ? `${editingNeighborhood} \u00b7 ${regionDraft}` : `${editingNeighborhood} de qualquer regi\u00e3o`}</strong>
+          <span>{regionDraft ? `Outras regi\u00f5es de ${editingNeighborhood} ser\u00e3o descartadas. A regi\u00e3o precisa estar leg\u00edvel na mesma linha da gaiola.` : `Sem restri\u00e7\u00e3o: qualquer regi\u00e3o de ${editingNeighborhood} poder\u00e1 participar da escolha.`}</span>
         </div>
         <div className="review-actions">
           <button className="button" type="button" onClick={() => setEditingRegionIndex(undefined)}>Cancelar</button>
@@ -402,8 +403,8 @@ export function GroupMessageCard({ kind, targetMode = "manual", config, groups, 
                   }}
                   placeholder="Bairro: Parque Penha"
                 />
-                {isCentroNeighborhood(route.bairro) ? (
-                  <button className="button region-map-button" aria-label={`Editar região da preferência ${index + 1}`} title={route.regiao || "Escolher a região do Centro"} disabled={busy} type="button" onClick={() => {
+                {supportsNeighborhoodRegion(route.bairro) ? (
+                  <button className="button region-map-button" aria-label={`Editar região da preferência ${index + 1}`} title={route.regiao || `Escolher a regi\u00e3o de ${route.bairro}`} disabled={busy} type="button" onClick={() => {
                     setEditingRegionIndex(index);
                     setRegionDraft(route.regiao);
                   }}><MapPin size={17} /> Região {route.regiao ? <small>configurada</small> : null}</button>

@@ -146,12 +146,49 @@ test("configuração e presets preservam região após reiniciar; duplicação c
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "region-config-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const file = path.join(directory, "config.json");
-  const routes = normalizeNeighborhoodPreferences([preference, { ...preference, regiao: "Campos - Centro" }, { ...preference }]);
-  assert.equal(routes.length, 2);
+  const leopoldina = { bairro: "Parque Leopoldina", regiao: "Campos - Parque Leopoldina" };
+  const routes = normalizeNeighborhoodPreferences([preference, { ...preference, regiao: "Campos - Centro" }, { ...preference }, leopoldina, leopoldina]);
+  assert.equal(routes.length, 3);
   const store = new ConfigStore(file);
   store.save({ rotasMonitoradasDetalhadas: routes, routePresets: [{ id: "region", name: "Centro certo", routes, createdAt: "2026-10-29", updatedAt: "2026-10-29" }] });
   const reloaded = new ConfigStore(file).load();
   assert.deepEqual(reloaded.rotasMonitoradasDetalhadas, routes);
   assert.deepEqual(reloaded.routePresets[0].routes, routes);
   assert.match(neighborhoodPreferenceLabel(routes[0]), /Centro.*Campos - Tamandaré/);
+});
+
+
+test("Parque Leopoldina pode ser filtrado pela regiao configurada", () => {
+  const preference = { cidade: "", bairro: "Parque Leopoldina", regiao: "Campos - Parque Leopoldina" };
+  const desired = { code: "L-31", stops: 28, region: "Campos - Parque Leopoldina", district: "Parque Leopoldina" };
+  const otherRegion = { code: "L-30", stops: 14, region: "Campos - Parque Joao Maria", district: "Parque Leopoldina" };
+  const result = selectPreferredNeighborhoodFromOcr(consensus([otherRegion, desired], true), [preference], 0, 0, "preference");
+  assert.equal(result.status, "selected");
+  assert.deepEqual(result.selections.map((item) => item.detection.code), ["L-31"]);
+  assert.equal(result.detection.regiao, "Campos - Parque Leopoldina");
+});
+
+test("Parque Leopoldina com regiao diferente ou ilegivel nao e enviado automaticamente", () => {
+  const preference = { bairro: "Parque Leopoldina", regiao: "Campos - Parque Leopoldina" };
+  for (const row of [
+    { code: "L-30", stops: 14, region: "Campos - Parque Joao Maria", district: "Parque Leopoldina" },
+    { code: "L-31", stops: 28, district: "Parque Leopoldina" }
+  ]) {
+    const result = selectPreferredNeighborhoodFromOcr(consensus([row], true), [preference]);
+    assert.notEqual(result.status, "selected");
+    assert.deepEqual(result.selections, []);
+  }
+  const withoutRegion = selectPreferredNeighborhoodFromOcr(
+    consensus([{ code: "L-30", stops: 14, region: "Campos - Parque Joao Maria", district: "Parque Leopoldina" }]),
+    [{ bairro: "Parque Leopoldina" }]
+  );
+  assert.equal(withoutRegion.status, "selected");
+});
+
+test("preferencia e editor preservam a regiao configurada do Parque Leopoldina", () => {
+  const routes = normalizeNeighborhoodPreferences([
+    { bairro: "Parque Leopoldina", regiao: "Campos - Parque Leopoldina" },
+    { bairro: "Parque Penha", regiao: "Campos - Outra regiao" }
+  ]);
+  assert.deepEqual(routes, [{ cidade: "", bairro: "Parque Leopoldina", regiao: "Campos - Parque Leopoldina", enabled: true }, { cidade: "", bairro: "Parque Penha", enabled: true }]);
 });

@@ -11,7 +11,7 @@ import { BotLogger } from "./logger";
 import { combineRouteImageBatch, DetectedRouteCode, extractNeighborhoodAfterCity, findAllGaiolaCodesFromOcr, findAllPlannedAtCodesFromOcr, findNeighborhoodInOcrLine, isSafeAutomaticGaiolaDetection, reconcileGaiolaDetectionsWithRomaneio } from "./ocr";
 import { readRouteImageOcrWithoutBlockingSocket, warmupIsolatedOcrWorker } from "./ocrIsolated";
 import { canonicalConfiguredNeighborhood, findManualRouteCandidatesFromOcr, normalizeRegionIdentity, selectPreferredNeighborhoodFromOcr } from "./ocrNeighborhoodSelection";
-import { isCentroNeighborhood } from "../shared/neighborhoodRegion";
+import { supportsNeighborhoodRegion } from "../shared/neighborhoodRegion";
 import { createWhatsAppVersionResolver, type ResolvedWhatsAppVersion } from "./versionLookup";
 import { DispatchQueueStore } from "./dispatchQueue";
 import { OcrAnalysisHistoryStore } from "./ocrAnalysisHistoryStore";
@@ -2898,10 +2898,10 @@ export class BotService extends EventEmitter {
         && selectedMetrics.some(({ paradas }) => paradas === undefined);
       const mixedPackages = selectedMetrics.some(({ pacotes }) => pacotes !== undefined)
         && selectedMetrics.some(({ pacotes }) => pacotes === undefined);
-      const centroNeedsRegionConfirmation = preferences.some((preference) => isCentroNeighborhood(preference.bairro) && preference.regiao)
-        && !decision.detections.some((candidate) => isCentroNeighborhood(candidate.bairro || "") && candidate.safeForAutomatic)
-        && findManualRouteCandidatesFromOcr(ocr).some((candidate) => isCentroNeighborhood(candidate.bairro || ""));
-      const needsReinforcedReading = decision.status !== "selected" || !decision.detection || mixedStops || mixedPackages || centroNeedsRegionConfirmation;
+      const configuredRegionNeedsConfirmation = preferences.some((preference) => supportsNeighborhoodRegion(preference.bairro) && preference.regiao)
+        && !decision.detections.some((candidate) => supportsNeighborhoodRegion(candidate.bairro || "") && candidate.safeForAutomatic)
+        && findManualRouteCandidatesFromOcr(ocr).some((candidate) => supportsNeighborhoodRegion(candidate.bairro || ""));
+      const needsReinforcedReading = decision.status !== "selected" || !decision.detection || mixedStops || mixedPackages || configuredRegionNeedsConfirmation;
       if (needsReinforcedReading) {
         readings = [];
         for (const imagePath of imagePaths) {
@@ -3379,7 +3379,7 @@ export class BotService extends EventEmitter {
         normalizarTexto(canonicalConfiguredNeighborhood(candidate.bairro)) ===
           normalizarTexto(canonicalConfiguredNeighborhood(option.bairro))
       );
-      const compatible = sameNeighborhood.filter((candidate) => !isCentroNeighborhood(candidate.bairro) || !candidate.regiao || option.regiao
+      const compatible = sameNeighborhood.filter((candidate) => !supportsNeighborhoodRegion(candidate.bairro) || !candidate.regiao || option.regiao
         && normalizeRegionIdentity(candidate.regiao) === normalizeRegionIdentity(option.regiao));
       if (sameNeighborhood.length && !compatible.length) {
         return `${option.bairro}: a região ${option.regiao || "não identificada"} não corresponde à região configurada. Envio automático bloqueado.`;

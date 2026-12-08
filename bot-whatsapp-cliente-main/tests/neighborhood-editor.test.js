@@ -244,3 +244,19 @@ test("botão de mapa só aparece para Centro e cancelar não altera a região sa
   editor.submit();
   assert.equal(editor.saved[0][8][0].regiao, undefined);
 });
+
+
+test("editor permite configurar a regiao do Parque Leopoldina", () => {
+  const editor = renderEditor();
+  assert.equal(editor.all((node) => /Editar regi.o da prefer.ncia/.test(node.props["aria-label"] || "")).length, 0);
+  editor.change(editor.find((node) => /Bairro da prefer.ncia 1/.test(node.props["aria-label"] || "")), "Parque Leopoldina");
+  editor.click(editor.find((node) => /Editar regi.o da prefer.ncia 1/.test(node.props["aria-label"] || "")));
+  assert.equal(editor.find((node) => node.type === "h2" && node.props.id === "region-editor-title").props.children, "Regi\u00e3o de Parque Leopoldina");
+  editor.change(editor.find((node) => /Escolher regi.o da prefer.ncia 1/.test(node.props["aria-label"] || "")), "__custom__");
+  editor.change(editor.find((node) => /Regi.o da prefer.ncia 1/.test(node.props["aria-label"] || "")), "Campos - Parque Leopoldina");
+  editor.click(editor.find((node) => node.type === "button" && /^Aplicar regi.o$/.test(node.props.children || "")));
+  editor.submit();
+  assert.deepEqual(JSON.parse(JSON.stringify(editor.saved[0][8])), [{
+    cidade: "", bairro: "Parque Leopoldina", regiao: "Campos - Parque Leopoldina", enabled: true
+  }]);
+});
