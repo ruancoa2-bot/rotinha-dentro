@@ -8460,6 +8460,21 @@ body,
   color: #a9d7ff;
 }
 
+.analysis-step.warning {
+  color: #ffda9e;
+  border-color: rgba(250, 171, 63, 0.42);
+  background: rgba(133, 69, 5, 0.16);
+}
+
+.analysis-step > svg {
+  flex-shrink: 0;
+}
+
+.analysis-step span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .automatic-analysis-routes {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));

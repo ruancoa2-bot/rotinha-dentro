@@ -252,7 +252,7 @@ export function selectPreferredNeighborhoodFromOcr(
       const metric = choiceMode === "quantity" ? choiceMetric : "stops";
       const leftValue = metric === "packages" ? left.pacotes : left.paradas;
       const rightValue = metric === "packages" ? right.pacotes : right.paradas;
-      if (leftValue !== undefined && rightValue !== undefined && leftValue !== rightValue) return leftValue - rightValue;
+      if (leftValue !== undefined && rightValue !== undefined) return leftValue - rightValue;
       if (leftValue !== undefined) return -1;
       if (rightValue !== undefined) return 1;
       return byCode.indexOf(left) - byCode.indexOf(right);
@@ -309,7 +309,7 @@ export function selectPreferredNeighborhoodFromOcr(
       if (choiceMode === "preference") return left.preferenceIndex - right.preferenceIndex;
       const leftValue = choiceMetric === "packages" ? left.detection.pacotes : left.detection.paradas;
       const rightValue = choiceMetric === "packages" ? right.detection.pacotes : right.detection.paradas;
-      if (leftValue !== undefined && rightValue !== undefined && leftValue !== rightValue) return leftValue - rightValue;
+      if (leftValue !== undefined && rightValue !== undefined) return leftValue - rightValue || left.preferenceIndex - right.preferenceIndex;
       if (leftValue !== undefined) return -1;
       if (rightValue !== undefined) return 1;
       return left.preferenceIndex - right.preferenceIndex;

@@ -80,6 +80,191 @@ function batch(...ids) {
   return ids.map((messageId) => ({ messageId, msg: { key: { id: messageId } }, groupJid: "group@g.us" }));
 }
 
+test("aviso antes do álbum não corta fotos, duplicatas ou arquivos de imagem", async (t) => {
+  const { bot } = createBot(t);
+  bot.preparedTargetJid = "group@g.us";
+  bot.armedAt = Date.now();
+  const photo = (id, message, jid = "group@g.us") => ({ key: { id, remoteJid: jid }, message });
+  const album = photo("album", { associatedChildMessage: { message: { imageMessage: {} } } });
+  const downloaded = [];
+  const dispatch = deferred();
+  const preview = deferred();
+  bot.createRouteImagePreview = async () => preview.promise;
+  bot.downloadRouteImage = async (msg) => {
+    downloaded.push(msg.key.id);
+    return Buffer.from(msg.key.id);
+  };
+  mockReading(t, async (file) => reading([fs.readFileSync(file, "utf8") === "album" ? "A-1 Cidade Centro" : "B-2 Cidade Jardim Azul"]));
+  const sent = [];
+  bot.dispatchPreparedOcrIfGroupOpen = async (trigger, context) => {
+    sent.push({ trigger, signal: context.openingSignal, messages: bot.pendingOcrMessages });
+    dispatch.resolve();
+  };
+  await bot.handleMessages([
+    photo("abertura", { conversation: "Grupo aberto" }), album, album,
+    photo("arquivo", { documentMessage: { mimetype: "application/octet-stream", fileName: "Rotas.JPEG" } }),
+    photo("externo", { imageMessage: {} }, "outro@g.us"),
+    { ...photo("antiga", { imageMessage: {} }), messageTimestamp: Math.floor(Date.now() / 1000) - 3600 }
+  ], bot.activeConnectionId);
+  let timer;
+  try {
+    await Promise.race([dispatch.promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Fila presa na prévia ou na abertura")), 2000);
+    })]);
+    await bot.handleMessages([album], bot.activeConnectionId);
+    assert.deepEqual(downloaded, ["album", "arquivo"]);
+    assert.equal(bot.hasQueuedRouteImageWork(), false);
+    assert.deepEqual(sent, [{ trigger: "automatic", signal: "opening_message", messages: ["Cliente A-1", "Cliente B-2"] }]);
+  } finally {
+    clearTimeout(timer);
+    bot.cancelPendingRouteImageBatch();
+    preview.resolve("preview");
+  }
+});
+
+test("falha no download do meio não apaga a primeira foto nem impede a terceira", async (t) => {
+  const { bot } = createBot(t);
+  const attempts = [];
+  bot.downloadRouteImage = async (msg) => {
+    attempts.push(msg.key.id);
+    if (msg.key.id === "falha") throw new Error("download indisponível");
+    return Buffer.from(msg.key.id);
+  };
+  bot.createRouteImagePreview = async (buffer) => "preview-" + buffer.toString();
+  mockReading(t, async (file) => reading([fs.readFileSync(file, "utf8") === "primeira" ? "A-1 Cidade Centro" : "B-2 Cidade Jardim Azul"]));
+  await bot.processRouteImageBatch(batch("primeira", "falha", "ultima"), 1);
+  assert.deepEqual(attempts, ["primeira", "falha", "falha", "ultima"]);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente A-1", "Cliente B-2"]);
+  assert.equal(bot.ocrRouteSelection.imagePreviewUrl, "preview-primeira");
+  assert.equal(bot.ocrRouteSelection.failedImages, 1);
+  assert.equal(bot.ocrRouteSelection.status, "confirmed");
+});
+
+test("download vazio e leitura vazia são recuperados sem repetir a foto boa", async (t) => {
+  const { bot } = createBot(t);
+  let downloads = 0;
+  const readings = [], stages = [];
+  bot.emitSnapshot = () => stages.push(bot.ocrRouteSelection.progress?.stage);
+  bot.downloadRouteImage = async (msg) => Buffer.from(++downloads === 1 ? "" : msg.key.id);
+  mockReading(t, async (file, options) => {
+    const name = fs.readFileSync(file, "utf8");
+    readings.push([name, options.maxReadings, options.fastFirst]);
+    if (name === "boa") return reading(["B-2 Cidade Jardim Azul"]);
+    return options.maxReadings === 1 ? reading([]) : reading(["A-1 Cidade Centro"]);
+  });
+  await bot.processRouteImageBatch(batch("boa", "dificil"), 1);
+  assert.deepEqual(readings, [["boa", 1, true], ["dificil", 1, true], ["dificil", 5, false]]);
+  assert.equal(downloads, 3);
+  assert.deepEqual(stages.filter((stage, i) => stage && stage !== stages[i - 1]),
+    ["downloading", "retrying", "reading", "downloading", "reading", "retrying"]);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente A-1", "Cliente B-2"]);
+  assert.equal(bot.ocrRouteSelection.failedImages, 0);
+});
+
+test("falha do motor em uma foto não cancela o restante do lote", async (t) => {
+  const { bot } = createBot(t);
+  bot.downloadRouteImage = async (msg) => Buffer.from(msg.key.id);
+  mockReading(t, async (file, options) => {
+    if (fs.readFileSync(file, "utf8") === "quebrada" || options.maxReadings === 1) throw new Error("motor indisponível");
+    return reading(["A-1 Cidade Centro"]);
+  });
+  await bot.processRouteImageBatch(batch("quebrada", "recuperada"), 1);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente A-1"]);
+  assert.equal(bot.ocrRouteSelection.failedImages, 1);
+});
+
+test("foto totalmente em branco informa o erro e pode ser lida novamente", async (t) => {
+  const { bot } = createBot(t);
+  let empty = true;
+  mockReading(t, async () => reading(empty ? [] : ["A-1 Cidade Centro"]));
+  await bot.processRouteImageBatch(batch("foto"), 1);
+  assert.equal(bot.ocrRouteSelection.status, "error");
+  assert.match(bot.ocrRouteSelection.message, /ler texto/);
+  assert.deepEqual(bot.pendingOcrMessages, []);
+  empty = false;
+  await bot.processRouteImageBatch(batch("foto"), 1);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente A-1"]);
+});
+
+test("queda de conexão no meio do download guarda só as pendentes e retoma sem duplicar", async (t) => {
+  const { bot } = createBot(t);
+  bot.preparedTargetJid = "group@g.us";
+  const attempts = [];
+  const waiting = deferred(), sent = deferred();
+  const deliveries = [];
+  bot.downloadRouteImage = async ({ key }) => {
+    attempts.push(key.id);
+    if (attempts.length === 2) {
+      bot.status = "reconnecting";
+      bot.sock = undefined;
+    }
+    if (!bot.sock) throw new Error("offline");
+    return Buffer.from(key.id);
+  };
+  bot.emitSnapshot = () => {
+    if (bot.ocrRouteSelection.progress?.stage === "reconnecting") waiting.resolve();
+  };
+  bot.dispatchPreparedOcrIfGroupOpen = async () => {
+    deliveries.push([...bot.pendingOcrMessages]);
+    sent.resolve();
+  };
+  mockReading(t, async (file) => reading([fs.readFileSync(file, "utf8") === "a" ? "A-1 Cidade Centro" : "B-2 Cidade Jardim Azul"]));
+  const messages = ["a", "b"].map((id) => ({ key: { id, remoteJid: "group@g.us" }, message: { imageMessage: {} } }));
+  await bot.handleMessages(messages, bot.activeConnectionId);
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("A fila não retomou")), 4000); });
+  try {
+    await Promise.race([waiting.promise, timeout]);
+    assert.equal(deliveries.length, 0);
+    assert.deepEqual(bot.pendingRouteImageBatch.map(item => item.messageId), ["b"]);
+    await bot.handleMessages(messages, bot.activeConnectionId);
+    assert.equal(bot.pendingRouteImageBatch.length, 1);
+    bot.status = "connected";
+    bot.sock = {};
+    await Promise.race([sent.promise, timeout]);
+    assert.deepEqual(deliveries, [["Cliente A-1", "Cliente B-2"]]);
+    assert.equal(bot.processingImageIds.size, 0);
+  } finally { clearTimeout(timer); }
+});
+
+test("a fila confere os metadados ao terminar mesmo se o aviso de abertura se perdeu", async (t) => {
+  const { bot } = createBot(t);
+  bot.preparedTargetJid = "group@g.us";
+  bot.groupState = "closed";
+  delete bot.dispatchPreparedOcrIfGroupOpen;
+  bot.refreshGroupMetadata = async () => ({ announce: false });
+  const sends = [];
+  bot.enviarMensagensRapidas = () => {
+    sends.push([...bot.pendingOcrMessages]);
+    return true;
+  };
+  mockReading(t, async () => reading(["A-1 Cidade Centro"]));
+  const photos = batch("foto");
+  bot.routeImageBatchProcessing = true;
+  await bot.processRouteImageBatch(photos, 1);
+  assert.equal(sends.length, 0);
+  bot.finishRouteImageBatch(photos);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sends, [["Cliente A-1"]]);
+});
+
+test("parada cancela uma leitura travada sem esperar o temporizador do OCR", async (t) => {
+  const { bot } = createBot(t);
+  const started = deferred(), last = deferred();
+  mockReading(t, async () => { started.resolve(); return last.promise; });
+  const work = bot.processRouteImageBatch(batch("abandonada"), 1);
+  await started.promise;
+  bot.disableMonitoring();
+  let timer;
+  try {
+    await Promise.race([work, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Leitura continuou travada")), 1000);
+    })]);
+    assert.equal(bot.ocrRouteSelection.status, "error");
+    assert.deepEqual(bot.pendingOcrMessages, []);
+  } finally { clearTimeout(timer); last.resolve(reading(["A-1 Cidade Centro"])); }
+});
+
 function lowConfidenceReading() {
   const source = reading(["A-1 AT2026110700001 27 99 Campos Centro"]);
   source.variants = [source.variants[0]];
@@ -271,12 +456,14 @@ test("painel recebe previa compacta enquanto OCR usa a imagem completa", async (
   const sharp = require("sharp");
   const source = await sharp({ create: { width: 1200, height: 500, channels: 3, background: "white" } }).png().toBuffer();
   bot.downloadRouteImage = async () => source;
-  mockReading(t, async (_imagePath, options) => {
-    assert.equal(options.preferCageCrop, false);
-    assert.equal(options.fastFirst, false);
+  const inputs = [];
+  mockReading(t, async (imagePath, options) => {
+    inputs.push({ original: fs.readFileSync(imagePath).equals(source), fast: options.fastFirst, crop: options.preferCageCrop });
     return reading(["A-1 Cidade Centro"]);
   });
   await bot.processRouteImageBatch(batch("preview"), 1);
+  assert.deepEqual(inputs, [{ original: true, fast: true, crop: false }]);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente A-1"]);
   assert.match(bot.ocrRouteSelection.imagePreviewUrl, /^data:image\/jpeg;base64,/);
 });
 

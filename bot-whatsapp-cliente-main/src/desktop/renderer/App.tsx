@@ -2763,13 +2763,20 @@ function AutomaticOcrAnalysisDialog({ selection, onClose, onConfirm, busy = fals
   if (!selection || selection.status === "idle") return null;
   const analyzing = selection.status === "analyzing";
   const finished = !analyzing;
+  const failed = selection.status === "error" || selection.dispatchState === "failed";
+  const progress = selection.progress;
+  const stageTitle = ({
+    queued: "Imagem recebida", downloading: "Baixando imagem", reading: "Lendo bairros e gaiolas",
+    retrying: "Nova tentativa", reconnecting: "Aguardando conexão"
+  })[progress?.stage || "reading"];
+  const manualLimit = selection.manualLimit || 3;
   const selectedOptions = selection.selectedOptionIds?.length
     ? selection.options.filter((option) => selection.selectedOptionIds?.includes(option.id))
     : [];
   const manualOptions = selection.options.filter((option) => option.manualOnly);
   const toggleManualOption = (id: string) => setManualIds((current) => current.includes(id)
     ? current.filter((item) => item !== id)
-    : current.length < 3 ? [...current, id] : current);
+    : current.length < manualLimit ? [...current, id] : current);
   const formatAnalysisTime = (milliseconds?: number) => {
     if (milliseconds === undefined) return "--";
     if (milliseconds < 1000) return `${milliseconds} ms`;
@@ -2782,22 +2789,52 @@ function AutomaticOcrAnalysisDialog({ selection, onClose, onConfirm, busy = fals
         <div className="sheet-heading">
           <div>
             <p className="panel-label">Bot imagem automático</p>
-            <h2 id="automatic-analysis-title">{analyzing ? "Analisando a imagem" : selection.dispatchState === "sent" ? "Rotas enviadas!" : selection.status === "confirmed" ? "Rota pronta" : "Imagem verificada"}</h2>
+            <h2 id="automatic-analysis-title">{analyzing ? progress && progress.total > 1 ? `Foto ${progress.current} de ${progress.total}` : "Analisando a imagem"
+              : failed ? "Confira a análise" : selection.dispatchState === "sent" ? "Rotas enviadas!"
+              : selection.dispatchState === "sending" ? "Enviando rotas" : selection.status === "confirmed" ? "Rotas prontas" : "Revisar rotas"}</h2>
           </div>
           <div className="automatic-analysis-heading-actions">
-            {analyzing ? <span className="mini-badge">PROCESSANDO</span> : null}
+            {analyzing && progress && progress.total > 1 ? <span className="mini-badge">{progress.current}/{progress.total}</span> : null}
             <button className="icon-button" title="Fechar análise e continuar usando o painel" aria-label="Fechar análise" type="button" onClick={onClose}><X size={20} /></button>
           </div>
         </div>
-        <div className="automatic-analysis-steps">
-          <article className="analysis-step done"><CheckCircle2 size={19} /><span><strong>Imagem recebida</strong><small>O servidor recebeu a foto do grupo.</small></span></article>
-          <article className={analyzing ? "analysis-step active" : "analysis-step done"}>{analyzing ? <RefreshCw className="spin" size={19} /> : <CheckCircle2 size={19} />}<span><strong>Lendo bairros e gaiolas</strong><small>{analyzing ? "Conferindo a associação de cada bairro com sua gaiola na imagem." : manualOptions.length ? `${manualOptions.length} rota(s) detectada(s) para revisão.` : `${selection.detectedRouteCount || selection.options.length} bairro(s) preferido(s) confirmado(s).`}</small></span></article>
-          <article className={analyzing ? "analysis-step" : "analysis-step done"}><Route size={19} /><span><strong>Conferindo as preferências</strong><small>{analyzing ? "Aguardando a leitura terminar." : selectedOptions.length ? "Preferência identificada e associação com a gaiola validada." : manualOptions.length ? "Sem correspondência automática; escolha manual disponível." : "Nenhuma escolha liberada para envio."}</small></span></article>
-          <article className={selection.status === "confirmed" ? "analysis-step done" : analyzing ? "analysis-step" : "analysis-step active"}><Send size={19} /><span><strong>{selection.dispatchState === "sent" ? "Envio concluído" : selection.dispatchState === "sending" ? "Enviando agora" : manualOptions.length && selection.status !== "confirmed" ? "Confirmação manual" : "Disparo automático"}</strong><small>{selection.dispatchState === "sent" ? selection.message : selection.dispatchState === "sending" ? "Aguardando a confirmação do WhatsApp." : selection.status === "confirmed" ? `${selection.preparedMessages?.length || 0} rota(s) pronta(s); aguardando o grupo abrir.` : analyzing ? "Aguardando uma preferência com leitura segura." : selection.message || "Nenhuma mensagem liberada."}</small></span></article>
+        <div className="automatic-analysis-steps" aria-live="polite">
+          {analyzing ? (
+            <article className="analysis-step active">
+              <RefreshCw className="spin" size={19} />
+              <span>
+                <strong>{stageTitle}</strong>
+                <small>{selection.message}</small>
+                {selectedOptions.length > 0 && <small>Rotas guardadas · {selectedOptions.map((option) => option.gaiola).join(", ")}</small>}
+              </span>
+            </article>
+          ) : failed ? (
+            <article className="analysis-step warning">
+              <AlertTriangle size={19} /><span><strong>{selection.dispatchState === "failed" ? "Envio não confirmado" : "Leitura sem resultado"}</strong>
+                <small>{uiText(selection.message || "Confira a imagem na conversa e reenvie a tabela completa.")}</small>
+              </span>
+            </article>
+          ) : (
+            <article className="analysis-step done">
+              {selection.dispatchState === "sending" ? <Send size={19} /> : <CheckCircle2 size={19} />}
+              <span>
+                <strong>{selection.dispatchState === "sent" ? "Confirmado pelo WhatsApp" : selection.dispatchState === "sending"
+                  ? "Aguardando confirmação do WhatsApp" : selectedOptions.length ? "Aguardando a abertura do grupo" : "Escolha manual disponível"}</strong>
+                <small>{selectedOptions.length && selection.dispatchState === "waiting"
+                  ? `Preparadas · ${selectedOptions.map((option) => option.gaiola).join(", ")}`
+                  : uiText(selection.message || "Confira as rotas abaixo.")}</small>
+              </span>
+            </article>
+          )}
+          {!analyzing && !failed && Boolean(selection.failedImages) && (
+            <article className="analysis-step warning"><AlertTriangle size={19} />
+              <span><strong>{selection.failedImages} foto(s) sem leitura</strong><small>As outras rotas foram mantidas. Consulte a Timeline para ver qual foto falhou.</small></span>
+            </article>
+          )}
         </div>
-        {selection.imagePreviewUrl ? (
+        {!analyzing && selection.imagePreviewUrl ? (
           <figure className="automatic-analysis-preview">
-            <figcaption>Imagem completa recebida do WhatsApp e usada na análise</figcaption>
+            <figcaption>{selectedOptions.length && !manualOptions.length ? `Foto da primeira rota · ${selectedOptions[0].gaiola}` : "Prévia da imagem analisada"}</figcaption>
             <AnalysisImage src={selection.imagePreviewUrl} alt="Imagem completa analisada pelo bot" />
           </figure>
         ) : null}
@@ -2813,7 +2850,7 @@ function AutomaticOcrAnalysisDialog({ selection, onClose, onConfirm, busy = fals
         {!analyzing && selectedOptions.length ? <div className="automatic-analysis-routes">{selectedOptions.map((option) => <article key={option.id}><strong>{option.gaiola}</strong><span>{option.bairro}</span>{option.paradas ? <small>{option.paradas} paradas identificadas</small> : null}{option.pacotes ? <small>{option.pacotes} pacotes identificados</small> : null}{option.cidade ? <small>{option.cidade}</small> : null}{option.observation ? <small>{option.observation}</small> : null}{option.romaneioMatch === true ? <small>{option.pacotes} pct · {option.distanciaKm.toFixed(3)} km</small> : null}</article>)}</div> : null}
         {!analyzing && manualOptions.length && !selectedOptions.length ? (
           <div className="manual-route-review">
-            <div><strong>Rotas encontradas</strong><small>Marque até 3 rotas. Nada será enviado sem sua confirmação.</small></div>
+            <div><strong>Rotas encontradas</strong><small>Marque até {manualLimit} rota(s). O envio depende da sua confirmação.</small></div>
             <div className="automatic-analysis-routes">
               {manualOptions.map((option) => (
                 <button key={option.id} type="button" className={manualIds.includes(option.id) ? "manual-route-option selected" : "manual-route-option"} onClick={() => toggleManualOption(option.id)}>
@@ -2828,7 +2865,6 @@ function AutomaticOcrAnalysisDialog({ selection, onClose, onConfirm, busy = fals
             </div>
           </div>
         ) : null}
-        {!analyzing && selection.message ? <p className={selection.status === "error" ? "inline-error" : "approval-message"}>{uiText(selection.message)}</p> : null}
         {!analyzing && selection.status === "error" && selection.line ? (
           <details className="automatic-analysis-diagnostic">
             <summary>Ver texto reconhecido pela IA</summary>

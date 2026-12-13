@@ -8,7 +8,7 @@ import { EventEmitter } from "events";
 import { ConfigStore, DEFAULT_CONFIG } from "./config";
 import { resolveGroup, normalizarTexto } from "./group";
 import { BotLogger } from "./logger";
-import { combineRouteImageBatch, DetectedRouteCode, extractNeighborhoodAfterCity, findAllGaiolaCodesFromOcr, findAllPlannedAtCodesFromOcr, findNeighborhoodInOcrLine, isSafeAutomaticGaiolaDetection, reconcileGaiolaDetectionsWithRomaneio } from "./ocr";
+import { type RouteOcrResult, DetectedRouteCode, extractNeighborhoodAfterCity, findAllGaiolaCodesFromOcr, findAllPlannedAtCodesFromOcr, findNeighborhoodInOcrLine, isSafeAutomaticGaiolaDetection, reconcileGaiolaDetectionsWithRomaneio } from "./ocr";
 import { readRouteImageOcrWithoutBlockingSocket, warmupIsolatedOcrWorker } from "./ocrIsolated";
 import { canonicalConfiguredNeighborhood, findManualRouteCandidatesFromOcr, normalizeRegionIdentity, selectPreferredNeighborhoodFromOcr } from "./ocrNeighborhoodSelection";
 import { supportsNeighborhoodRegion } from "../shared/neighborhoodRegion";
@@ -268,6 +268,9 @@ export class BotService extends EventEmitter {
   private lastOcrInsight?: RouteOcrInsight;
   private ocrRouteSelection: OcrRouteSelectionState = { status: "idle", options: [] };
   private processingImageIds = new Set<string>();
+  private pendingMediaIds = new Set<string>();
+  private routeImageAbort = new AbortController();
+  private ocrPreviewSourceId?: string;
   private pendingRouteImageBatch: Array<{ msg: any; groupJid: string; messageId: string }> = [];
   private ocrImageCandidateBatches: Array<{
     groupJid: string;
@@ -2094,6 +2097,14 @@ export class BotService extends EventEmitter {
       this.deferSecondarySocketTask(() => this.cacheRomaneioDocumentCandidates(messages || [], connectionId));
     });
     this.sock.ev.on("messages.update", (updates: any[]) => {
+      // A foto pode chegar só na atualização de uma mensagem ainda sem conteúdo.
+      if (connectionId === this.activeConnectionId && this.monitoringEnabled && this.pendingMediaIds.size) {
+        for (const { key, update } of updates || []) {
+          if (key?.remoteJid !== this.preparedTargetJid || !this.pendingMediaIds.has(key?.id) || !update?.message) continue;
+          const content = unwrapWhatsAppMessageContent(update.message);
+          if (isWhatsAppImageContent(content)) this.scheduleRouteImageProcessing({ ...update, key, message: content }, key.remoteJid);
+        }
+      }
       this.deferSecondarySocketTask(() => {
         if (connectionId !== this.activeConnectionId) return;
         for (const item of updates || []) this.handleDeletedMessageUpdate(item);
@@ -2531,6 +2542,7 @@ export class BotService extends EventEmitter {
 
       if (update.announce === true) {
         this.groupStateRevision++;
+        this.pendingOcrOpeningContext = undefined;
         this.groupState = "closed";
         this.grupoJaFechouDepoisDoInicio = true;
         this.sendCycleId += 1;
@@ -2615,16 +2627,26 @@ export class BotService extends EventEmitter {
       this.scheduleReactionProcessing(messages);
       return;
     }
-    for (const msg of messages || []) {
-      if (!msg?.message || !msg.key?.remoteJid) continue;
-      if (msg.key.remoteJid !== activeGroup.jid) continue;
-      const content = unwrapWhatsAppMessageContent(msg.message);
-      const isRouteImage = isWhatsAppImageContent(content);
-
-      if (this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr" && isRouteImage) {
-        this.logger.info(`Imagem recebida no grupo alvo (${String(msg.key.id || "sem ID")}, tipo ${content.imageMessage ? "foto" : "arquivo de imagem"}). Conferindo bairros preferidos e gaiolas na mesma linha.`);
-        this.scheduleRouteImageProcessing(msg, activeGroup.jid);
+    // Register every image before acting on an opening caption or notice.
+    // Otherwise an early return on the first message drops the rest of an album.
+    const imageMode = this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr";
+    const isOld = (msg: any) => imageMode && this.armedAt && msg?.messageTimestamp
+      && this.getMessageTimestampMs(msg) < Math.floor(this.armedAt / 1000) * 1000;
+    if (imageMode) {
+      for (const msg of messages || []) {
+        if (msg?.key?.remoteJid !== activeGroup.jid || isOld(msg)) continue;
+        if (!msg.message && msg.key.id) {
+          this.pendingMediaIds.add(msg.key.id);
+          if (this.pendingMediaIds.size > 100) this.pendingMediaIds.delete(this.pendingMediaIds.values().next().value!);
+          continue;
+        }
+        const content = unwrapWhatsAppMessageContent(msg.message);
+        if (isWhatsAppImageContent(content)) this.scheduleRouteImageProcessing({ ...msg, message: content }, activeGroup.jid);
       }
+    }
+    for (const msg of messages || []) {
+      if (!msg?.message || msg.key?.remoteJid !== activeGroup.jid || isOld(msg)) continue;
+      const content = unwrapWhatsAppMessageContent(msg.message);
 
       const texto =
         content.conversation ||
@@ -2708,105 +2730,95 @@ export class BotService extends EventEmitter {
   }
 
   private scheduleRouteImageProcessing(msg: any, groupJid: string) {
-    if (this.preparedTargetDispatchMode !== "ocr" || !downloadMediaMessage) return;
-
+    if (this.preparedTargetDispatchMode !== "ocr" || !this.monitoringEnabled || this.activeSendCycle) return;
     const messageId = String(msg?.key?.id || "");
-    if (!messageId || this.processingImageIds.has(messageId)) return;
-
+    this.pendingMediaIds.delete(messageId);
+    if (!messageId || this.processingImageIds.has(messageId)
+      || this.ocrImageCandidateBatches.some((item) => item.messageIds.includes(messageId))) return;
+    if (this.pendingOcrMessages.length && this.pendingOcrDispatchTrigger === "manual") {
+      this.logger.info("[IA] Foto recebida após a confirmação manual. Mantive as rotas escolhidas pelo cliente.");
+      return;
+    }
     this.processingImageIds.add(messageId);
     this.pendingRouteImageBatch.push({ msg, groupJid, messageId });
-    // Give immediate visual feedback while the short batching window and
-    // media download are still pending. The definitive analysis state reuses
-    // this id for the usual single-image flow.
-    const hasPreparedCandidates = this.ocrImageCandidateBatches.some((item) => item.options.length > 0);
-    this.ocrRouteSelection = hasPreparedCandidates
-      ? {
-        ...this.ocrRouteSelection,
-        options: this.getCombinedOcrImageOptions(this.configStore.load()),
-        estimatedDurationSeconds: this.estimateOcrAnalysisSeconds(),
-        message: `${this.ocrImageCandidateBatches.reduce((count, item) => count + item.messageIds.length, 0)} imagem(ns) na memória. Lendo a nova foto sem descartar as rotas já encontradas...`
-      }
-      : {
-        status: "analyzing",
-        options: [],
-        analysisId: `${this.clientEmail}:${messageId}`,
-        processedAt: new Date().toISOString(),
-        estimatedDurationSeconds: this.estimateOcrAnalysisSeconds(),
-        message: "Imagem recebida. Preparando a leitura agora..."
-      };
-    this.emitSnapshot();
-    if (this.routeImageBatchTimer) clearTimeout(this.routeImageBatchTimer);
-    const flush = () => {
-      this.routeImageBatchTimer = undefined;
-      if (!this.canProcessRouteImageBatch()) {
-        this.routeImageBatchTimer = setTimeout(flush, ROUTE_IMAGE_RECONNECT_WAIT_MS);
-        this.routeImageBatchTimer.unref?.();
-        return;
-      }
-      if (this.routeImageBatchProcessing || this.activeSendCycle) {
-        this.routeImageBatchTimer = setTimeout(flush, ROUTE_IMAGE_BATCH_QUIET_MS);
-        return;
-      }
-      const batch = this.pendingRouteImageBatch.splice(0, ROUTE_IMAGE_BATCH_MAX);
-      if (!batch.length) return;
-      const sequence = this.latestRouteImageSequence;
-      this.routeImageBatchProcessing = true;
-      this.logger.info(batch.length > 1
-        ? `[ROMANEIO] ${batch.length} imagens recebidas juntas. Analisando como um único lote.`
-        : "[ROMANEIO] Imagem encaminhada para análise.");
-      void this.processRouteImageBatch(batch, sequence).finally(() => {
-        this.finishRouteImageBatch(batch);
-      }).catch((error) => this.logger.warning(`Falha ao concluir análise da imagem: ${this.getErrorMessage(error)}`));
+    this.logger.info(`[IA] Imagem recebida no grupo alvo (${messageId}).`);
+    if (!this.routeImageBatchProcessing) {
+      this.showImageProgress(messageId, "queued", 1, this.pendingRouteImageBatch.length, "Foto na fila de análise.");
+      this.schedulePendingRouteImageBatch();
+    }
+  }
+
+  private showImageProgress(messageId: string, stage: NonNullable<OcrRouteSelectionState["progress"]>["stage"], current: number, total: number, message: string) {
+    const prior = this.ocrRouteSelection;
+    const base = prior.options.length ? prior : {
+      analysisId: `${this.clientEmail}:${messageId}`, options: [], processedAt: new Date().toISOString()
     };
-    if (this.pendingRouteImageBatch.length >= ROUTE_IMAGE_BATCH_MAX) flush();
-    else this.routeImageBatchTimer = setTimeout(flush, this.criticalDispatchInProgress ? 3000 : ROUTE_IMAGE_BATCH_QUIET_MS);
+    this.ocrRouteSelection = {
+      ...base, status: "analyzing", progress: { stage, current, total }, message,
+      estimatedDurationSeconds: this.estimateOcrAnalysisSeconds()
+    };
+    this.emitSnapshot();
   }
 
   private cancelPendingRouteImageBatch() {
     if (this.routeImageBatchTimer) clearTimeout(this.routeImageBatchTimer);
     this.routeImageBatchTimer = undefined;
-    for (const item of this.pendingRouteImageBatch) this.processingImageIds.delete(item.messageId);
+    this.routeImageAbort.abort();
+    this.routeImageAbort = new AbortController();
+    this.processingImageIds.clear();
+    this.pendingMediaIds.clear();
     this.pendingRouteImageBatch = [];
     this.latestRouteImageSequence += 1;
     this.ocrImageCandidateBatches = [];
     this.pendingOcrOpeningContext = undefined;
+    if (this.ocrRouteSelection.status === "analyzing") {
+      this.ocrRouteSelection = {
+        status: "error", options: [], analysisId: this.ocrRouteSelection.analysisId,
+        processedAt: new Date().toISOString(), message: "Leitura interrompida porque o bot ou as preferências mudaram."
+      };
+    }
   }
 
-  private schedulePendingRouteImageBatch() {
-    if (this.routeImageBatchTimer || this.routeImageBatchProcessing || !this.pendingRouteImageBatch.length) return;
+  private schedulePendingRouteImageBatch(delay = ROUTE_IMAGE_BATCH_QUIET_MS) {
+    if (!this.monitoringEnabled || this.routeImageBatchTimer || this.routeImageBatchProcessing || !this.pendingRouteImageBatch.length) return;
     this.routeImageBatchTimer = setTimeout(() => {
       this.routeImageBatchTimer = undefined;
+      if (!this.monitoringEnabled || !this.pendingRouteImageBatch.length) return;
       if (!this.canProcessRouteImageBatch()) {
-        this.routeImageBatchTimer = setTimeout(() => {
-          this.routeImageBatchTimer = undefined;
-          this.schedulePendingRouteImageBatch();
-        }, ROUTE_IMAGE_RECONNECT_WAIT_MS);
-        this.routeImageBatchTimer.unref?.();
+        if (this.ocrRouteSelection.progress?.stage !== "reconnecting") {
+          this.showImageProgress(this.pendingRouteImageBatch[0].messageId, "reconnecting", 1, this.pendingRouteImageBatch.length,
+            "Aguardando o WhatsApp reconectar para baixar as fotos.");
+        }
+        this.schedulePendingRouteImageBatch(ROUTE_IMAGE_RECONNECT_WAIT_MS);
         return;
       }
       if (this.activeSendCycle) { this.schedulePendingRouteImageBatch(); return; }
       const batch = this.pendingRouteImageBatch.splice(0, ROUTE_IMAGE_BATCH_MAX);
-      if (!batch.length) return;
       const sequence = this.latestRouteImageSequence;
       this.routeImageBatchProcessing = true;
-      void this.processRouteImageBatch(batch, sequence).finally(() => {
-        this.finishRouteImageBatch(batch);
-      }).catch((error) => this.logger.warning(`Falha ao concluir análise da imagem: ${this.getErrorMessage(error)}`));
-    }, this.criticalDispatchInProgress ? 3000 : ROUTE_IMAGE_BATCH_QUIET_MS);
+      this.logger.info(`[ROMANEIO] ${batch.length} imagem(ns) encaminhada(s) para análise.`);
+      void this.processRouteImageBatch(batch, sequence)
+        .finally(() => this.finishRouteImageBatch(batch, sequence))
+        .catch((error) => this.logger.warning(`Falha ao concluir análise da imagem: ${this.getErrorMessage(error)}`));
+    }, this.criticalDispatchInProgress ? 3000 : delay);
+    if (delay === ROUTE_IMAGE_RECONNECT_WAIT_MS) this.routeImageBatchTimer.unref?.();
   }
 
   private canProcessRouteImageBatch() {
     return this.monitoringEnabled && this.status === "connected" && Boolean(this.sock) && this.sock?.ws?.isOpen !== false;
   }
 
-  private finishRouteImageBatch(batch: Array<{ msg: any; groupJid: string; messageId: string }>) {
+  private finishRouteImageBatch(batch: Array<{ msg: any; groupJid: string; messageId: string }>, sequence = this.latestRouteImageSequence) {
     this.routeImageBatchProcessing = false;
-    for (const item of batch) this.processingImageIds.delete(item.messageId);
+    if (sequence === this.latestRouteImageSequence) {
+      const queued = new Set(this.pendingRouteImageBatch.map((item) => item.messageId));
+      for (const item of batch) if (!queued.has(item.messageId)) this.processingImageIds.delete(item.messageId);
+    }
     if (this.pendingRouteImageBatch.length) {
       this.schedulePendingRouteImageBatch();
       return;
     }
-    if (this.routeImageBatchTimer) return;
+    if (this.routeImageBatchTimer || sequence !== this.latestRouteImageSequence) return;
     this.dispatchOcrCandidatesAfterImageQueue();
   }
 
@@ -2832,12 +2844,10 @@ export class BotService extends EventEmitter {
     }
     const context = this.pendingOcrOpeningContext;
     this.pendingOcrOpeningContext = undefined;
-    if (context || this.groupState === "open") {
-      void this.dispatchPreparedOcrIfGroupOpen(this.pendingOcrDispatchTrigger, context || {})
-        .catch((error) => this.logger.warning(`[IA] Não consegui iniciar as rotas reunidas das imagens: ${this.getErrorMessage(error)}`));
-      return true;
-    }
-    return false;
+    // Check metadata once on drain in case WhatsApp missed the opening event.
+    void this.dispatchPreparedOcrIfGroupOpen(this.pendingOcrDispatchTrigger, context || {})
+      .catch((error) => this.logger.warning(`[IA] Não consegui iniciar as rotas reunidas das imagens: ${this.getErrorMessage(error)}`));
+    return true;
   }
 
   private rememberOcrImageCandidateBatch(
@@ -2864,7 +2874,11 @@ export class BotService extends EventEmitter {
     });
     // Keep this bounded: only parsed route candidates and source IDs live in
     // memory, never the downloaded photo bytes.
-    this.ocrImageCandidateBatches = this.ocrImageCandidateBatches.slice(-40);
+    if (this.ocrImageCandidateBatches.length > 40) {
+      const winners = new Set(this.getCombinedOcrImageOptions().map((option) => option.id));
+      const discard = this.ocrImageCandidateBatches.findIndex((entry) => !entry.options.some((option) => winners.has(option.id)));
+      if (discard >= 0) this.ocrImageCandidateBatches.splice(discard, 1);
+    }
   }
 
   private getCombinedOcrImageOptions(config = this.configStore.load()): OcrRouteOption[] {
@@ -2933,12 +2947,16 @@ export class BotService extends EventEmitter {
     if (!options.length) return options;
     const summary = this.getOcrImageCandidateSummary();
     const first = options[0];
+    if (first.sourceAnalysisId && this.ocrPreviewSourceId === first.sourceAnalysisId) {
+      imagePreviewUrl = this.ocrRouteSelection.imagePreviewUrl || imagePreviewUrl;
+    }
+    this.ocrPreviewSourceId = first.sourceAnalysisId;
     this.lastOcrInsight = {
       analysisId: summary.analysisId,
       sourceAnalysisIds: summary.sourceAnalysisIds,
       source: summary.source,
       text: summary.text,
-      line: options.map((option) => option.observation || `${option.gaiola} ${option.bairro}`).join("\n"),
+      line: options.map((option) => option.sourceLine || `${option.gaiola} ${option.bairro}`).join("\n"),
       route: first.rota,
       cidade: first.cidade,
       bairro: first.bairro,
@@ -2955,7 +2973,6 @@ export class BotService extends EventEmitter {
       preparedMessages: options.map((option) => `${config.nomeEnvio} ${option.gaiola}`.trim())
     };
     this.ocrRouteSelection = {
-      ...this.ocrRouteSelection,
       status: "ready",
       analysisId: summary.analysisId,
       source: summary.source,
@@ -2965,152 +2982,45 @@ export class BotService extends EventEmitter {
       imagePreviewUrl,
       timing,
       detectedRouteCount: options.length,
-      processedAt: new Date().toISOString(),
-      message: `${options.length} rota(s) elegíveis reunidas de ${summary.imageCount} imagem(ns): ${options.map((option) => `${option.bairro}, gaiola ${option.gaiola}${option.paradas ? `, ${option.paradas} paradas` : ""}${option.pacotes ? `, ${option.pacotes} pacotes` : ""}`).join("; ")}. ${analysisMessage}`
+      processedAt: new Date().toISOString()
     };
-    this.applyOcrRouteSelection(options, "automatic");
-    this.ocrRouteSelection = {
-      ...this.ocrRouteSelection,
-      analysisId: summary.analysisId,
-      options,
-      imagePreviewUrl,
-      message: `${options.length} rota(s) elegíveis reunidas de ${summary.imageCount} imagem(ns): ${options.map((option) => `${option.bairro}, gaiola ${option.gaiola}${option.paradas ? `, ${option.paradas} paradas` : ""}${option.pacotes ? `, ${option.pacotes} pacotes` : ""}`).join("; ")}. ${analysisMessage}`
-    };
+    this.applyOcrRouteSelection(options, "automatic",
+      `${options.length} rota(s) de ${summary.imageCount} imagem(ns) · ${options.map((option) => option.gaiola).join(", ")}. ${analysisMessage}`);
     if (this.pendingOcrReconnectDispatch) this.pendingOcrReconnectDispatch.analysisId = summary.analysisId;
     this.lastOcrDispatchKey = `${this.preparedTargetJid}:${summary.analysisId}:${options.map((item) => item.gaiola).join(",")}`;
     return options;
   }
 
   private async downloadRouteImage(message: unknown, socket: any): Promise<Buffer> {
+    if (!downloadMediaMessage) throw new Error("WhatsApp ainda não está pronto para baixar mídia.");
     return downloadMediaMessage(message, "buffer", { options: { signal: AbortSignal.timeout(30_000) } }, {
       logger: P({ level: "silent" }),
       reuploadRequest: socket.updateMediaMessage
     });
   }
 
-  private async processRouteImageBatch(batch: Array<{ msg: any; groupJid: string; messageId: string }>, sequence: number) {
-    if (!batch.length || sequence !== this.latestRouteImageSequence) return;
-    const groupJid = batch[0].groupJid;
-    const config = this.configStore.load();
-    const analysisSocket = this.sock;
-    // All clients receiving the same set of images coordinate the same event,
-    // even when WhatsApp delivered that set in a different order.
-    const sourceMessageIds = [...new Set(batch.map((item) => item.messageId))].sort();
-    const messageId = sourceMessageIds.join("+");
-    const analysisId = `${this.clientEmail}:${messageId}`;
-    const analysisStartedAtMs = Date.now();
-    const analysisStartedAt = new Date(analysisStartedAtMs).toISOString();
-    let imageDirectory: string | undefined;
-    let imagePreviewUrl: string | undefined;
-    let previewPromise: Promise<void> = Promise.resolve();
-    let dispatchRaceReady = false;
-    let analysisWatchdog: NodeJS.Timeout | undefined;
-    const isCurrent = () => sequence === this.latestRouteImageSequence && this.monitoringEnabled && this.configStore.load().targetDispatchMode === "ocr";
-    const reportState = (state: DispatchRaceEventState) => this.dispatchRaceEventReporter?.({
-      clientEmail: this.clientEmail, groupKey: groupJid, eventDetectedAt: analysisStartedAtMs, eventKey: messageId, state
-    });
-    const groupName = this.groups.find((group) => group.id === groupJid)?.name || config.grupoAlvoNome || groupJid;
-    const analysisContext = () => {
-      const finishedAt = Date.now();
-      return {
-        groupJid, groupName, analysisStartedAt,
-        analysisFinishedAt: new Date(finishedAt).toISOString(),
-        analysisDurationMs: Math.max(0, finishedAt - analysisStartedAtMs)
-      };
+  private async readImageWithRecovery(imagePath: string, config: BotConfig, signal: AbortSignal, deadlineAt: number, retry: (reason: string) => void) {
+    const preferences = this.getConfiguredOcrPreferences(config);
+    const choose = (ocr: RouteOcrResult) => selectPreferredNeighborhoodFromOcr(ocr, preferences,
+      config.ocrMaxStops, config.ocrMaxPackages, config.ocrRouteChoiceMode, config.ocrRouteChoiceMetric);
+    const read = (maxReadings: number, fastFirst: boolean) => {
+      const remaining = Math.min(125_000, deadlineAt - Date.now());
+      const timeoutMessage = "A leitura da imagem ultrapassou o limite de tempo.";
+      if (remaining <= 0) throw new ImageTimeoutError(timeoutMessage);
+      return withImageDeadline(
+        readRouteImageOcrWithoutBlockingSocket(imagePath, { maxReadings, fastFirst, preferCageCrop: false }),
+        signal, remaining, timeoutMessage
+      );
     };
-    const failCurrentAnalysis = (message: string) => {
-      const existingOptions = this.getCombinedOcrImageOptions(this.configStore.load());
-      const priorManualOptions = this.ocrRouteSelection.options.filter((option) => option.manualOnly);
-      if (existingOptions.length || this.pendingOcrMessages.length || priorManualOptions.length) {
-        this.ocrRouteSelection = {
-          ...this.ocrRouteSelection,
-          status: existingOptions.length || this.pendingOcrMessages.length ? "confirmed" : "ready",
-          options: existingOptions.length ? existingOptions : priorManualOptions.length ? priorManualOptions : this.ocrRouteSelection.options,
-          processedAt: new Date().toISOString(),
-          message: `${existingOptions.length || this.pendingOcrMessages.length || priorManualOptions.length} rota(s) de fotos anteriores continuam disponíveis. Esta imagem não terminou: ${message}`
-        };
-        this.rememberCurrentOcrAnalysis();
-        this.emitSnapshot();
-        return;
-      }
-      if (this.ocrRouteSelection.analysisId !== analysisId || this.ocrRouteSelection.status !== "analyzing") return;
-      this.ocrRouteSelection = { ...this.ocrRouteSelection, status: "error", processedAt: new Date().toISOString(), message };
-      this.rememberCurrentOcrAnalysis();
-      this.emitSnapshot();
-    };
-    const readOcrWithTimeout = (imagePath: string, options: { maxReadings: number; fastFirst: boolean; preferCageCrop: boolean }) => {
-      let timeout: NodeJS.Timeout | undefined;
-      const deadline = new Promise<never>((_resolve, reject) => {
-        timeout = setTimeout(() => reject(new Error("A leitura da imagem ultrapassou o limite de tempo.")), 125_000);
-        timeout.unref?.();
-      });
-      return Promise.race([readRouteImageOcrWithoutBlockingSocket(imagePath, options), deadline])
-        .finally(() => { if (timeout) clearTimeout(timeout); });
-    };
-
+    let initial: RouteOcrResult | undefined;
     try {
-      reportState("processing");
-      const preparedOptions = this.getCombinedOcrImageOptions(config);
-      this.ocrRouteSelection = preparedOptions.length
-        ? {
-          ...this.ocrRouteSelection,
-          options: preparedOptions,
-          estimatedDurationSeconds: this.estimateOcrAnalysisSeconds(),
-          message: `${preparedOptions.length} rota(s) já encontradas. Conferindo esta imagem sem substituir as anteriores...`
-        }
-        : {
-          status: "analyzing", options: [], analysisId, processedAt: new Date().toISOString(),
-          estimatedDurationSeconds: this.estimateOcrAnalysisSeconds(),
-          message: "Conferindo bairros e gaiolas da imagem..."
-        };
-      this.emitSnapshot();
-      analysisWatchdog = setTimeout(() => {
-        failCurrentAnalysis("A leitura demorou mais de 3 minutos e foi interrompida por segurança. Nenhuma rota desta imagem será enviada; feche o aviso e tente novamente.");
-        reportState("unavailable");
-      }, 3 * 60_000);
-      analysisWatchdog.unref?.();
-      if (config.targetDispatchMode !== "ocr" || !analysisSocket || !this.monitoringEnabled) {
-        throw new Error("O monitoramento foi parado ou a conexão mudou antes de a leitura começar.");
-      }
-      const preferences = this.getConfiguredOcrPreferences(config);
-      if (!config.nomeEnvio.trim()) throw new Error("Configure o nome de envio antes de analisar.");
-
-      // IDs of WhatsApp images are shared across clients. Never use those IDs
-      // as a globally shared temp path: one client could delete another's input.
-      imageDirectory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "bot-route-analysis-"));
-      const imagePaths = batch.map((_item, index) => path.join(imageDirectory!, `${index}.jpg`));
-      for (let index = 0; index < batch.length; index += 1) {
-        const buffer = await this.downloadRouteImage(batch[index].msg, analysisSocket);
-        if (!isCurrent()) { failCurrentAnalysis("A leitura foi interrompida porque o bot ou as preferências mudaram. Nenhuma rota foi enviada."); return; }
-        await fs.promises.writeFile(imagePaths[index], buffer);
-      }
-      // The OCR keeps using the original complete image. This compact copy is
-      // only for visual confirmation in the panel and never feeds detection.
-      const downloadFinishedAtMs = Date.now();
-      // A prévia é apenas visual e não precisa bloquear o início da IA. No
-      // perfil dedicado, Sharp trabalha em paralelo enquanto o OCR lê a foto.
-      previewPromise = (async () => {
-        try {
-          imagePreviewUrl = await this.createRouteImagePreview(imagePaths[0]);
-          const completedPreview = imagePreviewUrl;
-          this.deferSecondarySocketTask(() => this.publishRouteImagePreview(analysisId, sequence, completedPreview));
-        } catch (error) {
-          this.logger.warning(`Não consegui gerar a prévia da imagem: ${this.getErrorMessage(error)}`);
-        }
-      })();
-      let readings = [];
-      for (const imagePath of imagePaths) {
-        if (!isCurrent()) { failCurrentAnalysis("A leitura foi interrompida porque o bot ou as preferências mudaram. Nenhuma rota foi enviada."); return; }
-        // Start with one higher-resolution structural reading. Most screenshots
-        // are tabular and do not benefit from making several OCR workers compete
-        // for CPU before we know that a second interpretation is necessary.
-        readings.push(await readOcrWithTimeout(imagePath, {
-          maxReadings: 1, fastFirst: true, preferCageCrop: false
-        }));
-      }
-      if (!isCurrent()) { failCurrentAnalysis("A leitura foi interrompida porque o bot ou as preferências mudaram. Nenhuma rota foi enviada."); return; }
-      let ocr = combineRouteImageBatch(readings);
-      let decision = selectPreferredNeighborhoodFromOcr(ocr, preferences, config.ocrMaxStops, config.ocrMaxPackages, config.ocrRouteChoiceMode, config.ocrRouteChoiceMetric);
+      initial = await read(1, true);
+    } catch (error) {
+      if (signal.aborted || error instanceof ImageTimeoutError) throw error;
+      this.logger.warning(`[IA] A primeira leitura falhou: ${this.getErrorMessage(error)}`);
+    }
+    if (initial) {
+      const decision = choose(initial);
       const selectedMetrics = decision.selections.map(({ detection }) => detection);
       const mixedStops = selectedMetrics.some(({ paradas }) => paradas !== undefined)
         && selectedMetrics.some(({ paradas }) => paradas === undefined);
@@ -3118,191 +3028,248 @@ export class BotService extends EventEmitter {
         && selectedMetrics.some(({ pacotes }) => pacotes === undefined);
       const configuredRegionNeedsConfirmation = preferences.some((preference) => supportsNeighborhoodRegion(preference.bairro) && preference.regiao)
         && !decision.detections.some((candidate) => supportsNeighborhoodRegion(candidate.bairro || "") && candidate.safeForAutomatic)
-        && findManualRouteCandidatesFromOcr(ocr).some((candidate) => supportsNeighborhoodRegion(candidate.bairro || ""));
-      const needsReinforcedReading = decision.status !== "selected" || !decision.detection || mixedStops || mixedPackages || configuredRegionNeedsConfirmation;
-      if (needsReinforcedReading) {
-        readings = [];
-        for (const imagePath of imagePaths) {
-          if (!isCurrent()) { failCurrentAnalysis("A leitura foi interrompida porque o bot ou as preferências mudaram. Nenhuma rota foi enviada."); return; }
-          readings.push(await readOcrWithTimeout(imagePath, {
-            maxReadings: 5, fastFirst: true, preferCageCrop: false
-          }));
-        }
-        if (!isCurrent()) { failCurrentAnalysis("A leitura foi interrompida porque o bot ou as preferências mudaram. Nenhuma rota foi enviada."); return; }
-        ocr = combineRouteImageBatch(readings);
-        decision = selectPreferredNeighborhoodFromOcr(ocr, preferences, config.ocrMaxStops, config.ocrMaxPackages, config.ocrRouteChoiceMode, config.ocrRouteChoiceMetric);
+        && findManualRouteCandidatesFromOcr(initial).some((candidate) => supportsNeighborhoodRegion(candidate.bairro || ""));
+      if (decision.status === "selected" && decision.detection && !mixedStops && !mixedPackages && !configuredRegionNeedsConfirmation) {
+        return { ocr: initial, decision };
       }
-      const ocrFinishedAtMs = Date.now();
-      const comparedAt = Date.now();
-      const timing = {
-        startedAt: analysisStartedAt,
-        downloadMs: downloadFinishedAtMs - analysisStartedAtMs,
-        ocrMs: ocrFinishedAtMs - downloadFinishedAtMs,
-        comparisonMs: comparedAt - ocrFinishedAtMs
-      };
-      const detected = decision.detection;
-      if (decision.status !== "selected" || !detected) {
-        const manualOptions: OcrRouteOption[] = findManualRouteCandidatesFromOcr(ocr).slice(0, 12).map((candidate, index) => ({
-          id: `manual-image::${analysisId}::${candidate.code}`,
-          rank: index + 1,
-          rota: candidate.route || candidate.line,
-          gaiola: candidate.code,
-          bairro: candidate.bairro || "Destino não confirmado",
-          cidade: candidate.cidade,
-          regiao: candidate.regiao,
-          distanciaKm: 0, pacotes: candidate.pacotes || 0, paradas: candidate.paradas || 0,
-          pacotesIdentificados: candidate.pacotes !== undefined, paradasIdentificadas: candidate.paradas !== undefined,
-          passedFilters: false,
-          reasons: ["Rota detectada na imagem; exige confirmação manual antes do envio."],
-          score: candidate.confidence,
-          manualOnly: true,
-          observation: candidate.line
-        }));
-        this.emit("image-analysis", { id: analysisId, messageId, result: "unreadable", ...analysisContext() });
-        this.rememberOcrImageCandidateBatch(groupJid, analysisId, sourceMessageIds, [], ocr.source, ocr.text);
-        const priorOptions = this.getCombinedOcrImageOptions(config);
-        const priorManualOptions = this.ocrRouteSelection.options.filter((option) => option.manualOnly);
-        if (priorOptions.length) {
-          const preserved = this.applyCombinedOcrImageCandidates(
-            config,
-            { ...timing, totalMs: comparedAt - analysisStartedAtMs },
-            imagePreviewUrl || this.ocrRouteSelection.imagePreviewUrl,
-            `Esta foto não trouxe nova rota compatível (${decision.reason}). As rotas encontradas nas outras fotos continuam guardadas e prontas.`
-          );
-          this.logger.warning(`[IA] Esta imagem não trouxe novas rotas elegíveis; mantive ${preserved.length} rota(s) de fotos anteriores preparadas.`);
-          this.rememberCurrentOcrAnalysis();
-          this.emitSnapshot();
-          return;
-        }
-        if (this.pendingOcrMessages.length || priorManualOptions.length) {
-          this.ocrRouteSelection = {
-            ...this.ocrRouteSelection,
-            status: this.pendingOcrMessages.length ? "confirmed" : "ready",
-            options: priorManualOptions.length ? priorManualOptions : this.ocrRouteSelection.options,
-            processedAt: new Date().toISOString(),
-            message: `Esta foto não trouxe nova rota compatível (${decision.reason}). As rotas já preparadas continuam disponíveis.`
-          };
-          this.logger.warning("[IA] Esta imagem não trouxe nova rota elegível; mantive as rotas anteriores preparadas.");
-          this.rememberCurrentOcrAnalysis();
-          this.emitSnapshot();
-          return;
-        }
-        const candidateSummary = this.getOcrImageCandidateSummary();
-        this.ocrRouteSelection = {
-          status: manualOptions.length ? "ready" : "error", analysisId: candidateSummary.analysisId || analysisId, options: manualOptions, source: ocr.source,
-          imagePreviewUrl,
-          line: ocr.text.slice(0, 1200),
-          timing: { ...timing, totalMs: comparedAt - analysisStartedAtMs },
-          detectedRouteCount: manualOptions.length,
-          processedAt: new Date().toISOString(),
-          message: manualOptions.length
-            ? `${decision.reason} Detectei ${manualOptions.length} rota(s); selecione manualmente para enviar.`
-            : decision.reason
-        };
-        this.logger.warning(`[IA] Envio bloqueado: ${decision.reason}`);
-        this.rememberCurrentOcrAnalysis();
-        this.emitSnapshot();
-        return;
-      }
+    }
 
-      const messageLimit = Math.max(1, Math.min(3, Number(config.ocrCageMessageLimit) || 3));
-      const selections = (decision.selections.length ? decision.selections : [{
-        preferenceIndex: decision.preferenceIndex!, detection: detected
-      }]).slice(0, messageLimit);
-      const options: OcrRouteOption[] = selections.map(({ preferenceIndex, detection }, rank) => {
-        const preference = preferences[preferenceIndex];
-        return {
-          id: `neighborhood::${analysisId}::${preferenceIndex}::${detection.code}`,
-          rank: rank + 1, preferenceIndex, rota: detection.route, gaiola: detection.code,
-          bairro: preference.bairro, cidade: detection.cidade,
-          regiao: detection.regiao,
-          distanciaKm: 0, pacotes: detection.pacotes || 0, paradas: detection.paradas || 0,
-          pacotesIdentificados: detection.pacotes !== undefined, paradasIdentificadas: detection.paradas !== undefined,
-          passedFilters: true,
-          reasons: [`Preferência ${preferenceIndex + 1}: ${preference.bairro}`, detection.evidenceCount === 1 ? "Bairro e gaiola identificados juntos na linha da tabela." : "Bairro e gaiola conferidos na mesma linha em leituras concordantes.", detection.paradas ? `${detection.paradas} paradas identificadas após o AT.` : "", detection.pacotes ? `${detection.pacotes} pacotes identificados.` : ""].filter(Boolean),
-          score: detection.confidence,
-          observation: `${detection.regiao ? `Região: ${detection.regiao}. ` : ""}Selecionado diretamente da imagem, sem romaneio.`
-        };
-      });
-      this.rememberOcrImageCandidateBatch(groupJid, analysisId, sourceMessageIds, options, ocr.source, ocr.text);
-      const option = options[0];
-      const combinedOptions = this.getCombinedOcrImageOptions(config);
-      this.emit("image-analysis", {
-        id: analysisId, messageId, result: "detected", route: detected.route,
-        bairro: option.bairro, gaiola: detected.code, confidence: detected.confidence, ...analysisContext()
-      });
-      this.applyCombinedOcrImageCandidates(
-        config,
-        { ...timing, totalMs: comparedAt - analysisStartedAtMs },
-        imagePreviewUrl || this.ocrRouteSelection.imagePreviewUrl,
-        `${decision.reason} A escolha foi feita juntando as fotos recebidas enquanto aguardamos a abertura do grupo.`
-      );
-      dispatchRaceReady = true;
-      reportState("ready");
-      // Publish confirmation before group validation and dispatch. Later
-      // snapshots report sending and WhatsApp acknowledgement independently.
-      this.emitSnapshot();
-      this.logger.success(`[IA] ${options.map((item) => `${item.bairro} corresponde à gaiola ${item.gaiola}`).join("; ")}. Rotas ordenadas pela menor quantidade de paradas.`);
-      const sentImmediately = await this.dispatchPreparedOcrIfGroupOpen("automatic");
-      if (!sentImmediately && isCurrent()) this.logger.info("[IA] Bairro e gaiola preparados; aguardando abertura do grupo ou recuperação da conexão.");
-      this.emitSnapshot();
+    // Fast mode can stop at the first legible codes, even when the destinations
+    // are unreadable. In that case run all treatments on the original image.
+    const hasRoutes = Boolean(initial && findManualRouteCandidatesFromOcr(initial).some((route) => route.bairro));
+    retry(hasRoutes ? "Conferindo bairros, regiões e quantidades." : "Primeira leitura sem rotas. Tentando outros contrastes.");
+    try {
+      const reinforced = await read(5, hasRoutes);
+      if (!hasRoutes || findManualRouteCandidatesFromOcr(reinforced).length) {
+        return { ocr: reinforced, decision: choose(reinforced) };
+      }
     } catch (error) {
-      dispatchRaceReady = false;
-      if (!isCurrent()) {
-        failCurrentAnalysis("A análise foi interrompida porque o bot ou as preferências mudaram. Nenhuma rota foi enviada.");
-        return;
+      if (signal.aborted || !hasRoutes) throw error;
+      this.logger.warning(`[IA] Releitura indisponível: ${this.getErrorMessage(error)}. Mantive a primeira leitura.`);
+    }
+    return { ocr: initial!, decision: choose(initial!) };
+  }
+
+  private async processRouteImageBatch(batch: Array<{ msg: any; groupJid: string; messageId: string }>, sequence: number) {
+    if (!batch.length || sequence !== this.latestRouteImageSequence) return;
+    const groupJid = batch[0].groupJid;
+    const config = this.configStore.load();
+    const signal = this.routeImageAbort.signal;
+    const preferences = this.getConfiguredOcrPreferences(config);
+    const eventKey = [...new Set(batch.map((item) => item.messageId))].sort().join("+");
+    const started = Date.now();
+    const timing = { startedAt: new Date(started).toISOString(), downloadMs: 0, ocrMs: 0, comparisonMs: 0, totalMs: 0 };
+    const current = () => !signal.aborted && sequence === this.latestRouteImageSequence && this.monitoringEnabled
+      && this.preparedTargetDispatchMode === "ocr" && this.configStore.load().targetDispatchMode === "ocr";
+    const report = (state: DispatchRaceEventState, key = eventKey) => this.dispatchRaceEventReporter?.({
+      clientEmail: this.clientEmail, groupKey: groupJid, eventDetectedAt: started, eventKey: key, state
+    });
+    const groupName = this.groups.find((group) => group.id === groupJid)?.name || config.grupoAlvoNome || groupJid;
+    const manualOptions = this.ocrRouteSelection.options.filter((option) => option.manualOnly);
+    const previews = new Map<string, string>();
+    const pendingPreviews: Promise<void>[] = [];
+    let directory: string | undefined;
+    let failedImages = 0;
+    let lastReason = "";
+    let lastText = "";
+    let lastSource = "";
+    let lastId = "";
+    let ready = false;
+    let batchResult: "failed" | "detected" | "unreadable" = "failed";
+    const completedIds: string[] = [];
+    report("processing");
+    try {
+      for (const [index, { msg, messageId }] of batch.entries()) {
+        if (!current()) return;
+        const analysisId = `${this.clientEmail}:${messageId}`;
+        lastId = analysisId;
+        const photoStart = Date.now();
+        const progress = (stage: NonNullable<OcrRouteSelectionState["progress"]>["stage"], message: string) =>
+          this.showImageProgress(messageId, stage, index + 1, batch.length, message);
+        let step = "baixar a imagem";
+        if (this.routeImageBatchProcessing && !this.canProcessRouteImageBatch()) {
+          this.pendingRouteImageBatch.unshift(...batch.slice(index));
+          break;
+        }
+        try {
+          if (!config.nomeEnvio.trim()) throw new Error("Configure o nome de envio antes de analisar.");
+          progress("downloading", "Baixando a foto completa do WhatsApp.");
+          if (!this.sock) throw new Error("A conexão mudou antes de a leitura começar.");
+          let buffer: Buffer | undefined;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              buffer = await withImageDeadline(this.downloadRouteImage(msg, this.sock), signal, 31_000, "O download demorou demais.");
+              if (!buffer?.length) throw new Error("O WhatsApp devolveu um arquivo vazio.");
+              break;
+            } catch (error) {
+              if (!current() || attempt || (this.routeImageBatchProcessing && !this.canProcessRouteImageBatch())) throw error;
+              progress("retrying", "O download falhou. Tentando baixar a foto novamente.");
+              this.logger.warning(`[IA] Nova tentativa de download da foto ${messageId}.`);
+              await new Promise((resolve) => setTimeout(resolve, 200));
+              if (!current()) return;
+            }
+          }
+          if (!current() || !buffer) return;
+          step = "preparar a imagem";
+          // Temporary files are isolated by client, even for identical WhatsApp IDs.
+          directory ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), "bot-route-analysis-"));
+          const imagePath = path.join(directory, `${index}.jpg`);
+          await fs.promises.writeFile(imagePath, buffer);
+          if (!current()) return;
+          const readingStart = Date.now();
+          timing.downloadMs += readingStart - photoStart;
+          // Preview encoding has its own input and never holds the dispatch queue.
+          pendingPreviews.push(this.createRouteImagePreview(buffer).then((url) => {
+            previews.set(analysisId, url);
+            if (this.ocrPreviewSourceId === analysisId && !signal.aborted) {
+              this.deferSecondarySocketTask(() => this.publishRouteImagePreview(analysisId, sequence, url));
+            }
+          }).catch(() => this.logger.warning("[IA] Prévia indisponível. A leitura usa a foto original.")));
+          progress("reading", "Conferindo bairros e gaiolas na mesma linha.");
+          step = "ler a imagem";
+          const { ocr, decision } = await this.readImageWithRecovery(imagePath, config, signal, photoStart + 180_000, (reason) => {
+            if (!current()) return;
+            progress("retrying", reason);
+            this.logger.info(`[IA] Releitura da foto ${messageId}. ${reason}`);
+          });
+          if (!current()) return;
+          const comparedAt = Date.now();
+          timing.ocrMs += comparedAt - readingStart;
+          lastReason = decision.reason;
+          lastText = ocr.text.slice(0, 1200);
+          lastSource = ocr.source;
+          const detected = decision.detection;
+          if (decision.status === "selected" && detected) {
+            const selections = (decision.selections.length ? decision.selections : [{
+              preferenceIndex: decision.preferenceIndex!, detection: detected
+            }]);
+            const options: OcrRouteOption[] = selections.map(({ preferenceIndex, detection }, rank) => {
+              const preference = preferences[preferenceIndex];
+              return {
+                id: `neighborhood::${analysisId}::${preferenceIndex}::${detection.code}`,
+                sourceAnalysisId: analysisId, sourceLine: detection.line,
+                rank: rank + 1, preferenceIndex, rota: detection.route, gaiola: detection.code,
+                bairro: preference.bairro, cidade: detection.cidade,
+                regiao: detection.regiao,
+                distanciaKm: 0, pacotes: detection.pacotes || 0, paradas: detection.paradas || 0,
+                pacotesIdentificados: detection.pacotes !== undefined, paradasIdentificadas: detection.paradas !== undefined,
+                passedFilters: true,
+                reasons: [`Preferência ${preferenceIndex + 1}: ${preference.bairro}`, detection.evidenceCount === 1 ? "Bairro e gaiola identificados juntos na linha da tabela." : "Bairro e gaiola conferidos na mesma linha em leituras concordantes.", detection.paradas ? `${detection.paradas} paradas identificadas após o AT.` : "", detection.pacotes ? `${detection.pacotes} pacotes identificados.` : ""].filter(Boolean),
+                score: detection.confidence,
+                observation: `${detection.regiao ? `Região: ${detection.regiao}. ` : ""}Selecionado diretamente da imagem, sem romaneio.`
+              };
+            });
+            this.rememberOcrImageCandidateBatch(groupJid, analysisId, [messageId], options, ocr.source, ocr.text);
+            batchResult = "detected";
+            this.logger.success(`[IA] Foto ${messageId}. ${options.map((item) => item.bairro + " · " + item.gaiola).join(", ")}.`);
+          } else {
+            const detectedManual: OcrRouteOption[] = findManualRouteCandidatesFromOcr(ocr).slice(0, 40).map((candidate, index) => ({
+              id: `manual-image::${analysisId}::${candidate.code}`,
+              rank: index + 1, sourceAnalysisId: analysisId,
+              rota: candidate.route || candidate.line,
+              gaiola: candidate.code,
+              bairro: candidate.bairro || "Destino não confirmado",
+              cidade: candidate.cidade,
+              regiao: candidate.regiao,
+              distanciaKm: 0, pacotes: candidate.pacotes || 0, paradas: candidate.paradas || 0,
+              pacotesIdentificados: candidate.pacotes !== undefined, paradasIdentificadas: candidate.paradas !== undefined,
+              passedFilters: false,
+              reasons: ["Rota detectada na imagem; exige confirmação manual antes do envio."],
+              score: candidate.confidence,
+              manualOnly: true,
+              observation: candidate.line
+            }));
+            if (batchResult === "failed") batchResult = "unreadable";
+            if (detectedManual.length) {
+              for (const option of detectedManual) {
+                if (manualOptions.length < 40 && !manualOptions.some((saved) => saved.gaiola === option.gaiola)) manualOptions.push(option);
+              }
+              this.rememberOcrImageCandidateBatch(groupJid, analysisId, [messageId], [], ocr.source, ocr.text);
+            } else {
+              failedImages++;
+              lastReason = lastText.trim()
+                ? "Encontrei texto, mas não identifiquei uma gaiola com destino. Reenvie a tabela completa e legível."
+                : "Não consegui ler texto após a segunda tentativa. Reenvie a foto original como arquivo.";
+            }
+            this.logger.warning(`[IA] Foto ${messageId}. ${lastReason}`);
+          }
+          timing.comparisonMs += Date.now() - comparedAt;
+        } catch (error) {
+          if (!current()) return;
+          if (step === "baixar a imagem" && this.routeImageBatchProcessing && !this.canProcessRouteImageBatch()) {
+            this.pendingRouteImageBatch.unshift(...batch.slice(index));
+            this.logger.info("[IA] Conexão interrompida durante o download. Fotos pendentes guardadas até a reconexão.");
+            break;
+          }
+          failedImages++;
+          const detail = this.getErrorMessage(error);
+          lastReason = error instanceof ImageTimeoutError || !config.nomeEnvio.trim() || !this.sock
+            ? detail : `Falha ao ${step}. Reenvie a foto original como arquivo.`;
+          this.logger.warning(`[IA] Foto ${messageId}. Falha ao ${step}. ${detail}`);
+        }
+        completedIds.push(messageId);
       }
-      this.emit("image-analysis", { id: analysisId, messageId, result: "failed", ...analysisContext() });
-      this.rememberOcrImageCandidateBatch(groupJid, analysisId, sourceMessageIds, [], "falha na análise", "");
-      const priorOptions = this.getCombinedOcrImageOptions(config);
-      const priorManualOptions = this.ocrRouteSelection.options.filter((option) => option.manualOnly);
-      if (priorOptions.length) {
-        this.applyCombinedOcrImageCandidates(
-          config,
-          { startedAt: analysisStartedAt, downloadMs: 0, ocrMs: 0, comparisonMs: 0 },
-          imagePreviewUrl || this.ocrRouteSelection.imagePreviewUrl,
-          `A análise desta foto falhou (${this.getErrorMessage(error)}). As rotas das imagens anteriores continuam guardadas.`
-        );
-      } else if (this.pendingOcrMessages.length || priorManualOptions.length) {
-        this.ocrRouteSelection = {
-          ...this.ocrRouteSelection,
-          status: this.pendingOcrMessages.length ? "confirmed" : "ready",
-          options: priorManualOptions.length ? priorManualOptions : this.ocrRouteSelection.options,
-          processedAt: new Date().toISOString(),
-          message: `A análise desta foto falhou (${this.getErrorMessage(error)}). As rotas anteriores continuam disponíveis.`
-        };
+      if (!current() || !completedIds.length) return;
+      timing.totalMs = Date.now() - started;
+      const best = this.getCombinedOcrImageOptions(config)[0];
+      // Keep one usage record per batch. An extra download or reading isn't a new analysis.
+      const messageId = completedIds.sort().join("+");
+      const picked = batchResult === "detected" ? best : undefined;
+      this.emit("image-analysis", {
+        id: `${this.clientEmail}:${messageId}`, messageId, result: batchResult, groupJid, groupName,
+        analysisStartedAt: timing.startedAt, analysisFinishedAt: new Date().toISOString(),
+        analysisDurationMs: timing.totalMs, route: picked?.rota,
+        bairro: picked?.bairro, gaiola: picked?.gaiola, confidence: picked?.score
+      });
+      if (best) {
+        const preview = previews.get(best.sourceAnalysisId || "");
+        this.applyCombinedOcrImageCandidates(config, timing, preview,
+          "Mantive as melhores rotas de todas as fotos conforme suas preferências.");
+        ready = true;
       } else {
-        const candidateSummary = this.getOcrImageCandidateSummary();
+        const summary = this.getOcrImageCandidateSummary();
+        const sourceId = manualOptions[0]?.sourceAnalysisId || lastId;
+        const preview = previews.get(sourceId) || (this.ocrPreviewSourceId === sourceId ? this.ocrRouteSelection.imagePreviewUrl : undefined);
+        this.ocrPreviewSourceId = sourceId;
         this.ocrRouteSelection = {
-          status: "error", analysisId: candidateSummary.analysisId || analysisId, options: [], processedAt: new Date().toISOString(),
-          imagePreviewUrl,
-          message: `Análise da IA falhou: ${this.getErrorMessage(error)}`
+          status: manualOptions.length ? "ready" : "error", analysisId: summary.analysisId || lastId, options: manualOptions,
+          manualLimit: Math.max(1, Math.min(3, Number(config.ocrCageMessageLimit) || 3)),
+          source: lastSource, imagePreviewUrl: preview, line: lastText, timing,
+          detectedRouteCount: manualOptions.length, processedAt: new Date().toISOString(),
+          message: manualOptions.length
+            ? `${lastReason} Detectei ${manualOptions.length} rota(s) para revisão manual.`
+            : lastReason
         };
       }
+      this.ocrRouteSelection.failedImages = failedImages;
       this.rememberCurrentOcrAnalysis();
       this.emitSnapshot();
-      this.logger.warning(`Análise da IA falhou: ${this.getErrorMessage(error)}`);
+      if (ready && !this.hasQueuedRouteImageWork()) await this.dispatchPreparedOcrIfGroupOpen("automatic");
+    } catch (error) {
+      if (!current()) return;
+      const message = `Falha ao concluir a análise. ${this.getErrorMessage(error)}`;
+      this.logger.warning(`[IA] ${message}`);
+      this.ocrRouteSelection = { ...this.ocrRouteSelection, status: "error", progress: undefined, message };
+      this.emitSnapshot();
     } finally {
-      if (analysisWatchdog) clearTimeout(analysisWatchdog);
-      await previewPromise;
-      if (imagePreviewUrl && !this.criticalDispatchInProgress) this.publishRouteImagePreview(analysisId, sequence, imagePreviewUrl);
-      if (!dispatchRaceReady || !isCurrent()) reportState("unavailable");
-      if (sequence === this.latestRouteImageSequence) {
-        this.ocrAnalysisDurationsMs = [...this.ocrAnalysisDurationsMs, Date.now() - analysisStartedAtMs].slice(-10);
+      report(ready ? "ready" : "unavailable");
+      const combinedKey = this.getDispatchRaceEventKey();
+      if (ready && combinedKey && combinedKey !== eventKey) report("ready", combinedKey);
+      if (current()) this.ocrAnalysisDurationsMs = [...this.ocrAnalysisDurationsMs, timing.totalMs].slice(-10);
+      if (directory && path.dirname(directory) === path.resolve(os.tmpdir()) && path.basename(directory).startsWith("bot-route-analysis-")) {
+        await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => {
+          this.logger.warning("Não consegui remover uma imagem temporária da análise.");
+        });
       }
-      if (imageDirectory) {
-        // Only remove this invocation's mkdtemp directory inside the OS temp root.
-        const resolved = path.resolve(imageDirectory);
-        if (path.dirname(resolved) === path.resolve(os.tmpdir()) && path.basename(resolved).startsWith("bot-route-analysis-")) {
-          await fs.promises.rm(resolved, { recursive: true, force: true }).catch(() => {
-            this.logger.warning("Não consegui remover uma imagem temporária da análise.");
-          });
-        }
+      if (!this.routeImageBatchProcessing) {
+        await Promise.all(pendingPreviews);
+        const source = this.ocrPreviewSourceId;
+        if (source && previews.has(source) && current()) this.publishRouteImagePreview(source, sequence, previews.get(source)!);
       }
     }
   }
 
-  private async createRouteImagePreview(imagePath: string) {
+  private async createRouteImagePreview(imagePath: string | Buffer) {
     const { default: sharp } = await import("sharp");
     const preview = await sharp(imagePath).rotate().resize({ width: 960, withoutEnlargement: true })
       .jpeg({ quality: 60, mozjpeg: true }).toBuffer();
@@ -3314,19 +3281,21 @@ export class BotService extends EventEmitter {
     // A slow preview belongs to its own analysis, even after another photo or
     // a confirmed send has replaced the current state. It must never alter a
     // newer analysis, nor delay the first relay while the image is encoded.
-    const belongsToCurrentCombinedAnalysis = this.lastOcrInsight?.sourceAnalysisIds?.includes(analysisId) === true;
+    const belongsToCurrentCombinedAnalysis = this.ocrPreviewSourceId === analysisId
+      && sequence === this.latestRouteImageSequence;
     if (sequence === this.latestRouteImageSequence
       && (this.ocrRouteSelection.analysisId === analysisId || belongsToCurrentCombinedAnalysis)
       && this.ocrRouteSelection.imagePreviewUrl !== imagePreviewUrl) {
       this.ocrRouteSelection = { ...this.ocrRouteSelection, imagePreviewUrl };
       this.rememberCurrentOcrAnalysis();
     }
-    if (this.lastOcrInsight?.analysisId === analysisId || belongsToCurrentCombinedAnalysis) {
+    if (this.lastOcrInsight && (this.lastOcrInsight.analysisId === analysisId || belongsToCurrentCombinedAnalysis)) {
       this.lastOcrInsight = { ...this.lastOcrInsight, imagePreviewUrl };
     }
     this.ocrAnalysisHistoryStore.setAnalysisPreview(analysisId, imagePreviewUrl);
     if (belongsToCurrentCombinedAnalysis && this.ocrRouteSelection.analysisId) {
       this.ocrAnalysisHistoryStore.setAnalysisPreview(this.ocrRouteSelection.analysisId, imagePreviewUrl);
+      this.routeStore.setAnalysisPreview(this.ocrRouteSelection.analysisId, imagePreviewUrl);
     }
     this.routeStore.setAnalysisPreview(analysisId, imagePreviewUrl);
     this.emitSnapshot();
@@ -3403,6 +3372,7 @@ export class BotService extends EventEmitter {
     const socket = this.sock;
     const connectionId = this.activeConnectionId;
     const stillCurrent = () => this.monitoringEnabled && this.preparedTargetDispatchMode === "ocr"
+      && !this.hasQueuedRouteImageWork()
       && this.pendingOcrMessages.length > 0 && this.lastOcrInsight?.analysisId === analysisId
       && this.getActiveMonitoringGroup().jid === activeGroup.jid;
 
@@ -3614,7 +3584,7 @@ export class BotService extends EventEmitter {
     return true;
   }
 
-  private applyOcrRouteSelection(selected: OcrRouteOption[], mode: "manual" | "automatic") {
+  private applyOcrRouteSelection(selected: OcrRouteOption[], mode: "manual" | "automatic", message?: string) {
     const config = this.configStore.load();
     const violation = mode === "automatic" ? this.findOcrConditionViolation(selected, config) : undefined;
     if (violation) throw new Error(`${violation} Envio automático bloqueado pela condição do bairro.`);
@@ -3637,9 +3607,9 @@ export class BotService extends EventEmitter {
       preparedMessages: messages,
       dispatchState: "waiting",
       dispatchGroupName: activeGroup.name || config.grupoAlvoNome || "grupo alvo",
-      message: mode === "manual"
+      message: message || (mode === "manual"
         ? "Rotas confirmadas. O bot enviará quando o grupo abrir."
-        : `Rota pronta: ${messages.join(" | ")}. Aguardando o grupo abrir para enviar.`
+        : `Rota pronta: ${messages.join(" | ")}. Aguardando o grupo abrir para enviar.`)
     };
     this.rememberCurrentOcrAnalysis();
     this.logger.success(mode === "manual"
@@ -3774,6 +3744,8 @@ export class BotService extends EventEmitter {
   }
 
   private resetOcrRouteSelection() {
+    this.lastOcrInsight = undefined;
+    this.ocrPreviewSourceId = undefined;
     this.ocrRouteSelection = { status: "idle", options: [] };
   }
 
@@ -4387,7 +4359,8 @@ export class BotService extends EventEmitter {
       };
       this.rememberCurrentOcrAnalysis();
     }
-    if (finalizeQueue && confirmedCount > 0 && previousRoute?.mode === "target" && previousRoute.ocr) {
+    if (finalizeQueue && confirmedCount > 0 && previousRoute?.mode === "target" && previousRoute.ocr
+      && previousRoute.ocr.analysisId === this.lastOcrInsight?.analysisId) {
       this.ocrImageCandidateBatches = [];
       this.pendingOcrOpeningContext = undefined;
     }
@@ -4855,6 +4828,7 @@ export class BotService extends EventEmitter {
 
     this.monitoringEnabled = false;
     this.armedAt = undefined;
+    this.cancelPendingRouteImageBatch();
     this.invalidateInternalWarmState();
     this.clearHealthCheckTimer();
     this.clearWarmKeepAliveTimer();
@@ -6247,12 +6221,33 @@ export class BotService extends EventEmitter {
   }
 }
 
+class ImageTimeoutError extends Error {}
+
+async function withImageDeadline<T>(task: Promise<T>, signal: AbortSignal, milliseconds: number, message: string) {
+  let timer: NodeJS.Timeout | undefined;
+  let cancel: () => void;
+  const deadline = new Promise<never>((_, reject) => {
+    cancel = () => reject(new Error("Análise interrompida."));
+    if (signal.aborted) return cancel();
+    signal.addEventListener("abort", cancel, { once: true });
+    timer = setTimeout(() => reject(new ImageTimeoutError(message)), milliseconds);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([task, deadline]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", cancel!);
+  }
+}
+
 function unwrapWhatsAppMessageContent(message: any) {
   let content = message;
   const seen = new Set<any>();
   for (let depth = 0; depth < 8 && content && !seen.has(content); depth += 1) {
     seen.add(content);
     const nested = content.ephemeralMessage?.message
+      || content.associatedChildMessage?.message
       || content.viewOnceMessage?.message
       || content.viewOnceMessageV2?.message
       || content.viewOnceMessageV2Extension?.message
@@ -6267,7 +6262,8 @@ function unwrapWhatsAppMessageContent(message: any) {
 function isWhatsAppImageContent(content: any) {
   if (content?.imageMessage) return true;
   const mimeType = String(content?.documentMessage?.mimetype || "").toLowerCase();
-  return mimeType.startsWith("image/");
+  return mimeType.startsWith("image/") || ((!mimeType || mimeType === "application/octet-stream")
+    && /\.(?:jpe?g|png|webp)$/i.test(String(content?.documentMessage?.fileName || "")));
 }
 
 function roundMetric(value: number) {

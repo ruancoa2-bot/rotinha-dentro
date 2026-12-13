@@ -68,7 +68,7 @@ export async function getOrCreateSharedOcrResult(
     if (secondHit) return secondHit;
 
     const result = await analyze();
-    if (!isRouteOcrResult(result)) return result;
+    if (!isCacheableReading(result)) return result;
     await writeCacheRecord(resultPath, {
       version: CACHE_VERSION,
       createdAt: Date.now(),
@@ -119,11 +119,17 @@ async function readCachedResult(resultPath: string, ttlMs: number) {
       await fs.promises.unlink(resultPath).catch(() => undefined);
       return undefined;
     }
-    return isRouteOcrResult(record.result) ? record.result : undefined;
+    return isCacheableReading(record.result) ? record.result : undefined;
   } catch (error: any) {
     if (error?.code !== "ENOENT") await fs.promises.unlink(resultPath).catch(() => undefined);
     return undefined;
   }
+}
+
+function isCacheableReading(value: unknown): value is RouteOcrResult {
+  // A blank run can be transient. Don't serve it to every client for six hours.
+  return isRouteOcrResult(value) && [value, ...(value.variants || [])]
+    .some((reading) => reading.text.trim() || reading.lines.some((line) => line?.text?.trim()));
 }
 
 function isRouteOcrResult(value: any): value is RouteOcrResult {

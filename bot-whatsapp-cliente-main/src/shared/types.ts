@@ -215,6 +215,8 @@ export type BotStatusEvent = {
 };
 
 export type OcrRouteOption = {
+  sourceAnalysisId?: string;
+  sourceLine?: string;
   id: string;
   rank: number;
   preferenceIndex?: number;
@@ -238,6 +240,9 @@ export type OcrRouteOption = {
 };
 
 export type OcrRouteSelectionState = {
+  progress?: { stage: "queued" | "reconnecting" | "downloading" | "reading" | "retrying"; current: number; total: number };
+  manualLimit?: number;
+  failedImages?: number;
   status: "idle" | "analyzing" | "ready" | "confirmed" | "error";
   detected?: RomaneioDetectedInfo;
   source?: string;

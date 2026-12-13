@@ -175,7 +175,7 @@ function runOcrVariants(items: Awaited<ReturnType<typeof createPreprocessedImage
 }
 
 function combineOcrReadings(readings: RouteOcrResult[]): RouteOcrResult {
-  const primary = readings[0];
+  const primary = readings.find((reading) => reading.text.trim() || reading.lines.length) || readings[0];
   return {
     ...primary,
     source: readings.map((reading) => reading.source).join(" + "),

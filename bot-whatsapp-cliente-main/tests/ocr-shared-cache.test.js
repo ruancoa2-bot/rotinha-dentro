@@ -10,6 +10,20 @@ function result(source = "teste") {
   return { text: "C-20", lines: [], source };
 }
 
+test("uma leitura vazia não prende os outros clientes no cache", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bot-ocr-empty-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const imagePath = path.join(directory, "imagem.jpg");
+  fs.writeFileSync(imagePath, "imagem");
+  const env = { DATA_DIR: directory };
+  const blank = { text: " ", lines: [], source: "blank" };
+  await getOrCreateSharedOcrResult(imagePath, {}, async () => ({ ...blank, variants: [blank] }), env);
+  const recovered = await getOrCreateSharedOcrResult(imagePath, {}, async () => result("recuperada"), env);
+  assert.deepEqual(recovered, result("recuperada"));
+  const cached = await getOrCreateSharedOcrResult(imagePath, {}, async () => assert.fail("cache ignorado"), env);
+  assert.deepEqual(cached, recovered);
+});
+
 test("analises simultaneas da mesma imagem executam o OCR uma unica vez", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bot-ocr-cache-"));
   const imagePath = path.join(directory, "imagem.jpg");
