@@ -217,6 +217,7 @@ export type BotStatusEvent = {
 export type OcrRouteOption = {
   id: string;
   rank: number;
+  preferenceIndex?: number;
   rota: string;
   gaiola: string;
   bairro: string;
@@ -226,6 +227,8 @@ export type OcrRouteOption = {
   distanciaKm: number;
   pacotes: number;
   paradas: number;
+  pacotesIdentificados?: boolean;
+  paradasIdentificadas?: boolean;
   passedFilters: boolean;
   reasons: string[];
   score: number;
@@ -554,6 +557,7 @@ export type RouteReactionFinalState = {
 
 export type RouteOcrInsight = {
   analysisId?: string;
+  sourceAnalysisIds?: string[];
   source: string;
   text?: string;
   line?: string;

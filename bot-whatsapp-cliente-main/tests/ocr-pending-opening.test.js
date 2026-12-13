@@ -101,6 +101,25 @@ test("rota confirmada dispara na abertura mesmo sem ter recebido o fechamento an
   assert.equal(bot.routeStore.all()[0].confirmedCount, 1);
 });
 
+test("abertura durante leitura de imagem espera a fila e envia as rotas ja reunidas", async t => {
+  const { bot, sends } = createPendingBot(t, "automatic");
+  bot.pendingRouteImageBatch = [{ msg: {}, groupJid: "grupo@g.us", messageId: "foto-2" }];
+  bot.processingImageIds.add("foto-2");
+  bot.routeImageBatchProcessing = true;
+
+  bot.handleGroupsUpdate([{ id: "grupo@g.us", announce: false }], 5, Date.now() - 20);
+  assert.equal(sends.length, 0);
+  assert.equal(bot.pendingOcrOpeningContext.openingSignal, "group_update");
+
+  const pending = bot.pendingRouteImageBatch.splice(0);
+  bot.finishRouteImageBatch(pending);
+  await tick();
+
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].trigger, "automatic");
+  assert.equal(sends[0].timeline.openingSignal, "group_update");
+});
+
 test("mensagem de abertura retoma a imagem confirmada sem esperar outro fechamento", async t => {
   const { bot, sends } = createPendingBot(t, "automatic");
   await bot.handleMessages([{ key: { remoteJid: "grupo@g.us", id: "aviso" }, message: { conversation: "Grupo aberto, podem mandar" } }], 5);

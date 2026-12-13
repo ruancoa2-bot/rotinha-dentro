@@ -77,7 +77,7 @@ function mockReading(t, callback) {
 }
 
 function batch(...ids) {
-  return ids.map((messageId) => ({ messageId, msg: {}, groupJid: "group@g.us" }));
+  return ids.map((messageId) => ({ messageId, msg: { key: { id: messageId } }, groupJid: "group@g.us" }));
 }
 
 function lowConfidenceReading() {
@@ -223,6 +223,47 @@ test("IA respeita escolha de uma mensagem e nunca ultrapassa tres", async (t) =>
 
   bot.configStore.save({ ocrCageMessageLimit: 99 });
   assert.equal(bot.configStore.load().ocrCageMessageLimit, 3);
+});
+
+test("fotos sucessivas ficam reunidas e uma terceira sem preferencia nao apaga as rotas", async (t) => {
+  const { bot } = createBot(t);
+  bot.configStore.save({ ocrRouteChoiceMode: "preference", ocrCageMessageLimit: 3 });
+  bot.downloadRouteImage = async (message) => Buffer.from(message.key.id);
+  mockReading(t, async (imagePath) => {
+    const imageId = fs.readFileSync(imagePath, "utf8");
+    if (imageId === "foto-secundaria") return reading(["B-2 AT2026121200002 8 14 Cidade Jardim Azul"]);
+    if (imageId === "foto-principal") return reading(["A-1 AT2026121200001 5 10 Cidade Centro"]);
+    return reading(["Z-9 AT2026121200003 3 4 Cidade Bairro Desconhecido"]);
+  });
+
+  await bot.processRouteImageBatch(batch("foto-secundaria"), bot.latestRouteImageSequence);
+  await bot.processRouteImageBatch(batch("foto-principal"), bot.latestRouteImageSequence);
+  await bot.processRouteImageBatch(batch("foto-sem-preferencia"), bot.latestRouteImageSequence);
+
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente A-1", "Cliente B-2"]);
+  assert.deepEqual(bot.lastOcrInsight.analysisOptions.map((option) => option.gaiola), ["A-1", "B-2"]);
+  assert.equal(bot.ocrRouteSelection.status, "confirmed");
+  assert.match(bot.ocrRouteSelection.message, /3 imagem\(ns\)/);
+  assert.deepEqual(bot.lastOcrInsight.sourceAnalysisIds, [
+    "client@test.com:foto-secundaria",
+    "client@test.com:foto-principal",
+    "client@test.com:foto-sem-preferencia"
+  ]);
+});
+
+test("fotos diferentes do mesmo bairro mantem a gaiola com menos paradas", async (t) => {
+  const { bot } = createBot(t);
+  bot.setMessageSettings("Cliente", [], ["Centro"], [{ cidade: "", bairro: "Centro" }], "ocr", 3, 0, 0, "quantity", "stops");
+  bot.downloadRouteImage = async (message) => Buffer.from(message.key.id);
+  mockReading(t, async (imagePath) => fs.readFileSync(imagePath, "utf8") === "foto-mais-paradas"
+    ? reading(["C-1 AT2026121200001 9 18 Cidade Centro"])
+    : reading(["A-1 AT2026121200002 4 11 Cidade Centro"]));
+
+  await bot.processRouteImageBatch(batch("foto-mais-paradas"), bot.latestRouteImageSequence);
+  await bot.processRouteImageBatch(batch("foto-menos-paradas"), bot.latestRouteImageSequence);
+
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente A-1"]);
+  assert.equal(bot.lastOcrInsight.analysisOptions[0].paradas, 4);
 });
 
 test("painel recebe previa compacta enquanto OCR usa a imagem completa", async (t) => {
