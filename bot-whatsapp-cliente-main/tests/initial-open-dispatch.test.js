@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { BotService } = require("../dist/bot/connection.js");
+const { acknowledgeRelays } = require("./helpers/whatsapp-ack");
 
 function createBot() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bot-initial-open-"));
@@ -191,6 +192,7 @@ test("primeira mensagem não espera a adaptação aplicada à segunda", async ()
       mode: "race",
       events: []
     };
+    acknowledgeRelays(bot.sock);
     const dispatch = bot.sendAggressiveTargetSequence(
       "motoristas@g.us",
       ["Cliente A-1", "Cliente A-2"],
@@ -311,6 +313,7 @@ test("segunda mensagem só usa o socket depois do ACK da primeira", async () => 
     bot.emitSnapshot = () => undefined;
     bot.addStatusEvent = () => undefined;
 
+    acknowledgeRelays(bot.sock);
     const dispatch = bot.sendAggressiveTargetSequence(
       "motoristas@g.us",
       ["Cliente A-1", "Cliente A-2"],
@@ -358,6 +361,7 @@ test("primeiro relay começa antes de construir o envelope da segunda mensagem",
     bot.emitSnapshot = () => undefined;
     bot.addStatusEvent = () => undefined;
 
+    acknowledgeRelays(bot.sock);
     const dispatch = bot.sendAggressiveTargetSequence(
       "motoristas@g.us",
       ["Cliente A-1", "Cliente A-2"],
@@ -404,6 +408,7 @@ test("faixa especulativa libera a segunda mensagem sem esperar o ACK da primeira
     bot.addStatusEvent = () => undefined;
 
     const timeline = bot.createDispatchTimeline(Date.now(), Date.now(), "race", "group_update");
+    acknowledgeRelays(bot.sock);
     const dispatch = bot.sendAggressiveTargetSequence(
       "motoristas@g.us",
       ["Cliente A-1", "Cliente A-2"],
@@ -448,6 +453,7 @@ test("prioridade de cliente atrasa discretamente o primeiro relay do grupo alvo"
 
     const startedAt = Date.now();
     const timeline = bot.createDispatchTimeline(startedAt, startedAt, "race", "group_update");
+    acknowledgeRelays(bot.sock);
     const dispatch = bot.sendAggressiveTargetSequence(
       "motoristas@g.us",
       ["Cliente A-1"],
@@ -510,6 +516,7 @@ test("coordenação central impede relay até o servidor autorizar e confirma o 
 
     const startedAt = Date.now();
     const timeline = bot.createDispatchTimeline(startedAt, startedAt, "race", "group_update");
+    acknowledgeRelays(bot.sock);
     const dispatch = bot.sendAggressiveTargetSequence(
       "motoristas@g.us",
       ["Cliente A-1"],

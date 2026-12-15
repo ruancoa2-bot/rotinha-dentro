@@ -102,6 +102,7 @@ test("disparo real do serviço mantém a fila gravada e libera histórico depois
   bot.emitSnapshot = () => undefined; bot.keepIdlePreparationAlive = () => undefined;
   bot.rebuildPreparedRelayMessages = () => { bot.preparedRelayMessages = [{ key: { id: "first-message" }, message: { conversation: "Cliente D-16" } }]; };
   bot.sock = { relayMessage: async () => { calls++; await ack; } };
+  require("./helpers/whatsapp-ack").acknowledgeRelays(bot.sock);
   try {
     assert.equal(bot.enviarMensagensRapidas(1, "automatic", Date.now(), "group_update"), true);
     assert.equal(calls, 1);

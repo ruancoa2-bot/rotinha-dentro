@@ -377,7 +377,7 @@ export class RouteStore {
         : [],
       confirmedCount: Number(input.confirmedCount || 0),
       totalCount: Number(input.totalCount || 0),
-      status: ["sending", "sent", "partial", "failed"].includes(input.status) ? input.status : "sending",
+      status: ["sending", "accepted", "sent", "partial", "failed"].includes(input.status) ? input.status : "sending",
       createdAt: typeof input.createdAt === "string" ? input.createdAt : new Date().toISOString(),
       updatedAt: typeof input.updatedAt === "string" ? input.updatedAt : new Date().toISOString(),
       validated: Boolean(input.validated),
@@ -521,6 +521,9 @@ export class RouteStore {
 
     return {
       eventDetectedAt: typeof input.eventDetectedAt === "string" ? input.eventDetectedAt : new Date().toISOString(),
+      acceptedMessages: Array.isArray(input.acceptedMessages) ? input.acceptedMessages.filter(Number.isInteger) : undefined,
+      deliveredMessages: Array.isArray(input.deliveredMessages) ? input.deliveredMessages.filter(Number.isInteger) : undefined,
+      unconfirmedMessages: Array.isArray(input.unconfirmedMessages) ? input.unconfirmedMessages.filter(Number.isInteger) : undefined,
       sendStartedAt: typeof input.sendStartedAt === "string" ? input.sendStartedAt : new Date().toISOString(),
       firstRelayCalledAt: typeof input.firstRelayCalledAt === "string" ? input.firstRelayCalledAt : undefined,
       firstAckAt: typeof input.firstAckAt === "string" ? input.firstAckAt : undefined,

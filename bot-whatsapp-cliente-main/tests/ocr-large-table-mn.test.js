@@ -146,6 +146,7 @@ test("foto real de 27/11 libera M-22 automaticamente e preserva N-27, N-23 e M-8
       bot.createRouteImagePreview=async()=>undefined;
       bot.rebuildPreparedRelayMessages=(_jid,messages)=>{bot.preparedRelayMessages=messages.map((text,i)=>({key:{id:`fixture-${i}`},message:{conversation:text}}));};
       bot.sock={relayMessage:async(_jid,message)=>{sent.push(message.conversation);}};
+      require("./helpers/whatsapp-ack").acknowledgeRelays(bot.sock);
       isolated.readRouteImageOcrWithoutBlockingSocket=async(_file,options)=>{calls.push(options.maxReadings);return structuredClone(ocr);};
       await bot.processRouteImageBatch([{messageId:"fixture-image",groupJid:"fixture@g.us",msg:{}}],1);
       assert.deepEqual(calls,[1]); assert.deepEqual(sent,[]);

@@ -154,6 +154,9 @@ export type RouteDispatchTimelineEvent = {
 };
 
 export type RouteDispatchTimeline = {
+  acceptedMessages?: number[];
+  deliveredMessages?: number[];
+  unconfirmedMessages?: number[];
   eventDetectedAt: string;
   sendStartedAt: string;
   firstRelayCalledAt?: string;
@@ -253,7 +256,8 @@ export type OcrRouteSelectionState = {
   options: OcrRouteOption[];
   selectedOptionIds?: string[];
   preparedMessages?: string[];
-  dispatchState?: "waiting" | "sending" | "sent" | "failed";
+  dispatchState?: "waiting" | "sending" | "accepted" | "partial" | "sent" | "failed";
+  deliveryCount?: number;
   dispatchGroupName?: string;
   dispatchCompletedAt?: string;
   message?: string;
@@ -707,7 +711,7 @@ export type RouteDispatch = {
   sentMessageIds: string[];
   confirmedCount: number;
   totalCount: number;
-  status: "sending" | "sent" | "partial" | "failed";
+  status: "sending" | "accepted" | "sent" | "partial" | "failed";
   createdAt: string;
   updatedAt: string;
   validated: boolean;

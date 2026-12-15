@@ -231,6 +231,11 @@ function routeAgeState(route: RouteDispatch) {
   return ageMs <= 10 * 60 * 1000 ? "recent" : "past";
 }
 
+function dispatchLabel(route: RouteDispatch) {
+  if (route.status === "sent") return route.dispatchTimeline?.deliveredMessages?.length ? "Entrega confirmada" : "Envio registrado";
+  return { sending: "Aguardando confirmação", accepted: "Aceita pelo WhatsApp", partial: "Envio parcial", failed: "Sem confirmação" }[route.status];
+}
+
 function reactionFinalLabel(route: RouteDispatch) {
   if (route.lastReactionState?.status === "removed") return "Reagiu e removeu";
   if (route.lastReactionState?.status === "active") return "Reagiu e manteve";
@@ -486,7 +491,7 @@ function RouteSidePanel({
         <section className="adminx-detail-grid">
           <MetricCard Icon={Zap} tone="blue" title="Origem" value={triggerLabel(route)} detail={route.mode} />
           <MetricCard Icon={MessageSquareText} tone={route.lastReactionState?.status === "removed" ? "yellow" : route.reactions.length ? "green" : "blue"} title="Reação final" value={reactionFinalLabel(route)} detail={formatShort(route.lastReactionState?.updatedAt)} />
-          <MetricCard Icon={SendIcon} tone={route.status === "sent" ? "green" : route.status === "failed" ? "red" : "yellow"} title="Envio" value={`${route.confirmedCount}/${route.totalCount}`} detail={route.status} />
+          <MetricCard Icon={SendIcon} tone={route.status === "sent" ? "green" : route.status === "failed" ? "red" : "yellow"} title="Aceitas pelo WhatsApp" value={`${route.confirmedCount}/${route.totalCount}`} detail={dispatchLabel(route)} />
           <MetricCard Icon={ShieldCheck} tone={routeDecision(route) === "validated" ? "green" : routeDecision(route) === "rejected" ? "red" : "yellow"} title="Decisão" value={routeDecision(route)} detail={route.validatedBy || route.rejectedBy || "pendente"} />
         </section>
         <section className="adminx-detail-section">
@@ -497,7 +502,7 @@ function RouteSidePanel({
             <dt>Modo</dt><dd>{route.mode}</dd>
             <dt>Trigger</dt><dd>{triggerLabel(route)}</dd>
             <dt>Sinal que iniciou</dt><dd>{openingSignalLabel(route.dispatchTimeline?.openingSignal)}</dd>
-            <dt>Mensagem enviada em</dt><dd>{formatDate(route.createdAt)}</dd>
+            <dt>Tentativa de envio</dt><dd>{formatDate(route.createdAt)}</dd>
             <dt>Recência</dt><dd>{routeAgeState(route) === "recent" ? "Recente (menos de 10 minutos)" : "Passada (mais de 10 minutos)"}</dd>
             <dt>Atualizada</dt><dd>{formatDate(route.updatedAt)}</dd>
             <dt>Motivo do admin</dt><dd>{route.decisionReason || "Sem motivo registrado"}</dd>
@@ -530,7 +535,8 @@ function RouteSidePanel({
               <dt>Coordenação do primeiro envio</dt><dd>{formatMs(route.dispatchTimeline.coordinationWaitMs)}</dd>
               <dt>Espera por prioridade</dt><dd>{formatMs(route.dispatchTimeline.priorityDelayMs)}</dd>
               <dt>Criptografia do grupo</dt><dd>{formatMs(route.dispatchTimeline.groupEncryptionMs)}</dd>
-              <dt>Retorno da mensagem no grupo</dt><dd>{formatMs(route.dispatchTimeline.firstGroupEchoMs)}</dd>
+              <dt>Primeiro recibo no grupo</dt><dd>{route.dispatchTimeline.deliveredMessages?.length ? formatMs(route.dispatchTimeline.firstGroupEchoMs) : "Sem recibo"}</dd>
+              <dt>Mensagens com recibo</dt><dd>{route.dispatchTimeline.deliveredMessages?.join(", ") || "Nenhuma"}</dd>
               <dt>Preparação dos destinatários</dt><dd>{formatMs(route.dispatchTimeline.participantEncryptionMs)}</dd>
               <dt>Dispositivos preparados antes da abertura</dt><dd>{route.dispatchTimeline.senderKeyPreparedRecipients ?? "Não registrado"}</dd>
               <dt>Chaves antecipadas utilizadas</dt><dd>{route.dispatchTimeline.senderKeyCacheHits ?? "Não registrado"}</dd>
@@ -559,7 +565,7 @@ function RouteSidePanel({
         </section>
         {route.ocr ? (
           <section className="adminx-detail-section adminx-analysis-replay">
-            <div className="adminx-replay-heading"><div><p className="panel-label">Replay do cliente</p><h3>Análise inteligente da imagem</h3></div><span className={`status-pill ${route.status === "sent" ? "tone-green" : "tone-yellow"}`}>{route.status === "sent" ? "Enviada" : route.status}</span></div>
+            <div className="adminx-replay-heading"><div><p className="panel-label">Replay do cliente</p><h3>Análise inteligente da imagem</h3></div><span className={`status-pill ${route.status === "sent" ? "tone-green" : "tone-yellow"}`}>{dispatchLabel(route)}</span></div>
             {route.ocr.imagePreviewUrl ? <AnalysisImage className="adminx-ocr-preview" src={route.ocr.imagePreviewUrl} alt="Prévia da imagem processada" /> : null}
             {route.ocr.analysisMessage ? <p className="adminx-replay-message">{route.ocr.analysisMessage}</p> : null}
             {route.ocr.analysisOptions?.length ? <div className="adminx-replay-routes">{route.ocr.analysisOptions.map((option) => <article key={option.id}><strong>{option.gaiola}</strong><span>{option.bairro}</span><small>{option.paradas ? `${option.paradas} paradas` : "Paradas não identificadas"}</small><small>{option.pacotes ? `${option.pacotes} pacotes` : "Pacotes não identificados"}</small></article>)}</div> : null}
@@ -2551,7 +2557,7 @@ function RouteTable({
                 {clientIncidentSummary(route) ? <small className="adminx-cell-note">{clientIncidentSummary(route)}</small> : null}
               </td>
               <td data-label="Validação"><StatusPill tone={routeDecision(route) === "validated" ? "green" : routeDecision(route) === "rejected" ? "red" : "yellow"}>{routeDecisionLabel(route)}</StatusPill></td>
-              <td data-label="Envio">{route.confirmedCount}/{route.totalCount} - {route.status}</td>
+              <td data-label="Envio">{route.confirmedCount}/{route.totalCount} · {dispatchLabel(route)}</td>
               <td data-label="Data">{formatShort(route.createdAt)}</td>
               {deletionView ? <><td data-label="Exclusão detectada">{formatDate(routeDeletedAt(route))}</td><td data-label="Quem apagou">{deletionSummary(route)}</td><td data-label="Validação anterior">{route.validationBeforeDeletion ? `Sim · ${route.validationBeforeDeletion.validationLeaderName || route.validationBeforeDeletion.validatedBy || "confirmada"}` : "Sem validação"}</td></> : null}
               <td data-label="Ações">

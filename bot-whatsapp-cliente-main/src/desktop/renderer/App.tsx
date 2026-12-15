@@ -506,8 +506,8 @@ function getIncidentAuditLines(route: RouteDispatch) {
     lines.push(`Horário da remoção: ${formatDate(lastReaction.updatedAt)}`);
   }
 
-  if (route.messages.length) lines.push(`Mensagem enviada: ${route.messages.join(" | ")}`);
-  if (route.sentMessageIds.length) lines.push(`IDs enviados: ${route.sentMessageIds.join(", ")}`);
+  if (route.messages.length) lines.push(`Mensagens da tentativa · ${route.messages.join(" | ")}`);
+  if (route.sentMessageIds.length) lines.push(`IDs da tentativa · ${route.sentMessageIds.join(", ")}`);
   if (incident?.snoozeCount) lines.push(`Adiamentos usados: ${incident.snoozeCount}/3`);
   if (incident?.snoozedUntil) lines.push(`Último prazo: ${formatDate(incident.snoozedUntil)}`);
   return lines;
@@ -989,7 +989,7 @@ function AdminRouteHistory({
                   <small>{new Date(route.createdAt).toLocaleString("pt-BR")}</small>
                 </div>
                 <strong>{route.groupName || route.groupJid || "Grupo sem nome"}</strong>
-                <small>{route.clientEmail} · {route.confirmedCount}/{route.totalCount} enviadas · {route.reactions.length} reação(ões)</small>
+                <small>{route.clientEmail} · {route.confirmedCount}/{route.totalCount} aceitas · {route.reactions.length} reação(ões)</small>
                 <div className="admin-route-feed-messages">
                   {route.messages.map((message, index) => (
                     <span key={`${route.id}-compact-message-${index}`}>{uiText(message)}</span>
@@ -1073,7 +1073,7 @@ function RouteRow({
       <div className="route-meta">
         <span>{getRouteTriggerLabel(route)}</span>
         <span>{createdAt}</span>
-        <span>{route.confirmedCount}/{route.totalCount} enviadas</span>
+        <span>{route.confirmedCount}/{route.totalCount} aceitas</span>
         <span>{route.reactions.length} reações</span>
       </div>
       <div className="route-messages">
@@ -1876,7 +1876,7 @@ function AdminDashboard({ userEmail, onLogout }: { userEmail: string; onLogout: 
     ...filteredRoutes.slice(0, 4).map((route) => ({
       id: `route-${route.id}`,
       time: route.updatedAt,
-      title: `${getRouteTriggerLabel(route)} · ${route.confirmedCount}/${route.totalCount} enviada(s)`,
+      title: `${getRouteTriggerLabel(route)} · ${route.confirmedCount}/${route.totalCount} aceita(s) · ${route.dispatchTimeline?.deliveredMessages?.length || 0} com recibo`,
       detail: `${route.groupName || route.groupJid} · ${route.clientEmail}`,
       tone: route.mode === "test" ? "purple" : "yellow"
     }))
@@ -2747,7 +2747,8 @@ function AutomaticOcrAnalysisDialog({ selection, onClose, onConfirm, busy = fals
   useEffect(() => { closeRef.current = onClose; }, [onClose]);
   useEffect(() => setManualIds([]), [selection?.analysisId]);
   useEffect(() => {
-    if (selection?.dispatchState !== "sent") return;
+    setShowDispatchSuccess(false);
+    if (selection?.dispatchState !== "sent" || !selection.deliveryCount) return;
     const shouldShowSuccess = !wasAnalysisRemembered(OCR_SUCCESS_SEEN_KEY, selection.analysisId);
     if (shouldShowSuccess) rememberAnalysisId(OCR_SUCCESS_SEEN_KEY, selection.analysisId);
     setShowDispatchSuccess(shouldShowSuccess);
@@ -2759,11 +2760,14 @@ function AutomaticOcrAnalysisDialog({ selection, onClose, onConfirm, busy = fals
       if (successTimer !== undefined) window.clearTimeout(successTimer);
       window.clearTimeout(analysisTimer);
     };
-  }, [selection?.analysisId, selection?.dispatchCompletedAt, selection?.dispatchState]);
+  }, [selection?.analysisId, selection?.dispatchCompletedAt, selection?.dispatchState, selection?.deliveryCount]);
   if (!selection || selection.status === "idle") return null;
   const analyzing = selection.status === "analyzing";
   const finished = !analyzing;
   const failed = selection.status === "error" || selection.dispatchState === "failed";
+  const delivered = selection.dispatchState === "sent" && Boolean(selection.deliveryCount);
+  const partial = selection.dispatchState === "partial";
+  const accepted = selection.dispatchState === "accepted" || (selection.dispatchState === "sent" && !delivered);
   const progress = selection.progress;
   const stageTitle = ({
     queued: "Imagem recebida", downloading: "Baixando imagem", reading: "Lendo bairros e gaiolas",
@@ -2790,7 +2794,7 @@ function AutomaticOcrAnalysisDialog({ selection, onClose, onConfirm, busy = fals
           <div>
             <p className="panel-label">Bot imagem automático</p>
             <h2 id="automatic-analysis-title">{analyzing ? progress && progress.total > 1 ? `Foto ${progress.current} de ${progress.total}` : "Analisando a imagem"
-              : failed ? "Confira a análise" : selection.dispatchState === "sent" ? "Rotas enviadas!"
+              : failed ? "Confira a análise" : delivered ? "Entrega confirmada" : partial ? "Envio parcial" : accepted ? "Aguardando recibo"
               : selection.dispatchState === "sending" ? "Enviando rotas" : selection.status === "confirmed" ? "Rotas prontas" : "Revisar rotas"}</h2>
           </div>
           <div className="automatic-analysis-heading-actions">
@@ -2808,10 +2812,10 @@ function AutomaticOcrAnalysisDialog({ selection, onClose, onConfirm, busy = fals
                 {selectedOptions.length > 0 && <small>Rotas guardadas · {selectedOptions.map((option) => option.gaiola).join(", ")}</small>}
               </span>
             </article>
-          ) : failed ? (
+          ) : failed || partial || accepted ? (
             <article className="analysis-step warning">
-              <AlertTriangle size={19} /><span><strong>{selection.dispatchState === "failed" ? "Envio não confirmado" : "Leitura sem resultado"}</strong>
-                <small>{uiText(selection.message || "Confira a imagem na conversa e reenvie a tabela completa.")}</small>
+              <AlertTriangle size={19} /><span><strong>{partial ? "Algumas mensagens ficaram sem confirmação" : accepted ? "Entrega no grupo ainda não confirmada" : selection.dispatchState === "failed" ? "Envio não confirmado" : "Leitura sem resultado"}</strong>
+                <small>{selection.dispatchState === "sent" ? "Registro antigo sem comprovante de entrega. Confira o grupo." : uiText(selection.message || "Confira a imagem na conversa e reenvie a tabela completa.")}</small>
               </span>
             </article>
           ) : (
@@ -2876,12 +2880,12 @@ function AutomaticOcrAnalysisDialog({ selection, onClose, onConfirm, busy = fals
           <button className="button" type="button" onClick={onClose}>Fechar análise</button>
         </div> : null}
       </section>
-      {showDispatchSuccess ? (
+      {showDispatchSuccess && delivered ? (
         <section className="dispatch-success-overlay" role="status" aria-live="assertive" aria-label="Envio concluído">
           <span className="dispatch-success-overlay-icon"><CheckCircle2 size={46} /></span>
           <p className="panel-label">Disparo concluído</p>
-          <h2>Rota enviada com sucesso!</h2>
-          <p>O WhatsApp confirmou o envio para <strong>{selection.dispatchGroupName || "o grupo alvo"}</strong>.</p>
+          <h2>Entrega confirmada</h2>
+          <p>Recebemos um recibo de entrega para cada mensagem em <strong>{selection.dispatchGroupName || "o grupo alvo"}</strong>.</p>
           <div className="dispatch-success-overlay-routes">{(selection.preparedMessages || []).map((message) => <span key={message}>{message}</span>)}</div>
           <small>Voltando para os detalhes da análise...</small>
         </section>
@@ -3793,7 +3797,7 @@ function PanelApp() {
                   return (
                     <button className="ocr-analysis-history-item" key={analysis.analysisId || analysis.processedAt} type="button" onClick={() => setHistoryOcrSelection(analysis)}>
                       <span><strong>{chosen.map((option) => `${option.gaiola} · ${option.bairro}`).filter(Boolean).join(", ") || "Nenhuma preferência selecionada"}</strong><small>{formatDate(analysis.processedAt)}</small></span>
-                      <small>{analysis.status === "confirmed" ? `${analysis.preparedMessages?.length || 0} mensagem(ns) preparada(s)` : uiText(analysis.message || "Análise concluída")}</small>
+                      <small>{analysis.dispatchState === "waiting" ? `${analysis.preparedMessages?.length || 0} mensagem(ns) preparada(s)` : uiText(analysis.message || "Análise concluída")}</small>
                     </button>
                   );
                 })}

@@ -300,7 +300,7 @@ test("nota baixa em uma linha completa chega ao disparo automático sem leitura 
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, [1]);
   assert.deepEqual(sent, ["Cliente A-1"]);
-  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  assert.equal(bot.ocrRouteSelection.dispatchState, "accepted");
   assert.equal(bot.ocrRouteSelection.options[0].score, 20);
   assert.equal(bot.ocrRouteSelection.options[0].manualOnly, undefined);
   assert.equal(bot.routeStore.all()[0].confirmedCount, 1);
@@ -602,7 +602,7 @@ test("grupo aberto troca a analise para sucesso somente apos confirmacao do envi
   acknowledged = true;
   sendCycle.resolve();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
-  assert.match(bot.ocrRouteSelection.message, /Cliente F-30/);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "accepted");
+  assert.match(bot.ocrRouteSelection.message, /aceitou 1\/1/);
   assert.ok(bot.ocrRouteSelection.dispatchCompletedAt);
 });

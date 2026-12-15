@@ -19,6 +19,7 @@ import { RouteStore } from "./routeStore";
 import { TelemetryStore } from "./telemetryStore";
 import { useSqliteAuthState } from "./sqliteAuthState";
 import { PreparedSenderKeys } from "./preparedSenderKeys";
+import { GroupSendConfirmations, RejectedSend, UnconfirmedSend } from "./groupSendConfirmations";
 import { DEFAULT_LEADER_CONTACTS } from "./leaderDefaults";
 import { RomaneioStore } from "../services/romaneio/romaneioStore";
 import { isPreferredImageCity, PREFERRED_IMAGE_CITY, rankImageRouteOptions } from "../services/romaneio/rankImageRoutes";
@@ -328,7 +329,8 @@ export class BotService extends EventEmitter {
   private leaderContacts = new Map<string, string>();
   private activeRouteByCycle = new Map<number, string>();
   private routeMessageIdsByCycle = new Map<number, string[]>();
-  private outboundRaceTracking = new Map<string, { cycleId: number; timeline: RouteDispatchTimeline; relayCalledAt: number; routeId?: string }>();
+  private outboundRaceTracking = new Map<string, { jid: string; number: number; cycleId: number; timeline: RouteDispatchTimeline; relayCalledAt: number; routeId?: string }>();
+  private groupConfirmations = new GroupSendConfirmations((jid, id, delivered) => this.recordGroupConfirmation(jid, id, delivered));
   private dispatchQueueIdByCycle = new Map<number, string>();
   private pendingCredsSave?: NodeJS.Timeout;
   private credsSaveInFlight?: Promise<void>;
@@ -1286,6 +1288,7 @@ export class BotService extends EventEmitter {
     this.monitoringEnabled = false;
     this.monitoringMode = "target";
     this.stopping = true;
+    this.groupConfirmations.detach(this.sock);
     this.removeSocketActivityListener?.();
     this.removeSocketActivityListener = undefined;
     const preparedSenderKeyClose = this.closePreparedSenderKeys();
@@ -1693,7 +1696,7 @@ export class BotService extends EventEmitter {
         return true;
       } catch (error) {
         const message = this.getErrorMessage(error);
-        if (attempt === maxAttempts) {
+        if (attempt === maxAttempts || error instanceof UnconfirmedSend || error instanceof RejectedSend) {
           this.logger.error(`Falha no aquecimento ${messageNumber}: ${message}`);
           return false;
         }
@@ -2067,6 +2070,7 @@ export class BotService extends EventEmitter {
       cachedGroupMetadata: async (jid: string) => this.groupMetadataCache.get(jid)
     });
     this.installPreparedSenderKeys(this.sock);
+    this.groupConfirmations.bind(this.sock);
     this.trackSocketActivity(this.sock);
 
     this.sock.ev.on("creds.update", () => {
@@ -2093,7 +2097,6 @@ export class BotService extends EventEmitter {
       });
       // Retornos de disparos anteriores são telemetria; uma abertura nova ganha
       // prioridade quando o WhatsApp agrupa ambos no mesmo lote.
-      this.recordOutboundGroupEcho(messages || []);
       this.deferSecondarySocketTask(() => this.cacheRomaneioDocumentCandidates(messages || [], connectionId));
     });
     this.sock.ev.on("messages.update", (updates: any[]) => {
@@ -2198,6 +2201,7 @@ export class BotService extends EventEmitter {
         this.monitoringMode === "target" &&
         this.preparedTargetDispatchMode === "ocr" &&
         this.pendingOcrMessages.length &&
+        !this.hasUnresolvedRelay(interruptedCycleId) &&
         (!interruptedCycleId || (this.acceptedMessageCountByCycle.get(interruptedCycleId) || 0) === 0)
       ) {
         this.deferOcrDispatchUntilReconnect(
@@ -2546,8 +2550,12 @@ export class BotService extends EventEmitter {
         this.groupState = "closed";
         this.grupoJaFechouDepoisDoInicio = true;
         this.sendCycleId += 1;
-        this.activeSendCycle = undefined;
-        this.criticalDispatchInProgress = false;
+        // Cancel unstarted jobs but don't reopen the lane while an earlier
+        // message may still receive its ACK.
+        if (!this.hasUnresolvedRelay(this.activeSendCycleId)) {
+          this.activeSendCycle = undefined;
+          this.criticalDispatchInProgress = false;
+        }
         this.logger.info(`🔒 ${activeGroup.label} FECHADO. Bot armado para próxima abertura.`);
         this.prepareSendPlan();
         this.scheduleClosingWarmup();
@@ -3397,19 +3405,14 @@ export class BotService extends EventEmitter {
     }
 
     const previousDispatch = analysisId
-      ? this.routeStore.all().find((route) => route.ocr?.analysisId === analysisId && route.confirmedCount > 0)
+      ? this.routeStore.all().find((route) => route.ocr?.analysisId === analysisId
+        && (route.confirmedCount > 0 || route.dispatchTimeline?.unconfirmedMessages?.length))
       : undefined;
     if (previousDispatch) {
       this.pendingOcrReconnectDispatch = undefined;
-      this.ocrRouteSelection = {
-        ...this.ocrRouteSelection,
-        dispatchState: "sent",
-        dispatchCompletedAt: previousDispatch.updatedAt || new Date().toISOString(),
-        message: `${previousDispatch.confirmedCount} rota(s) já confirmada(s) pelo WhatsApp. Nenhuma mensagem será duplicada.`
-      };
-      this.rememberCurrentOcrAnalysis();
+      this.showOcrDispatchResult(previousDispatch.confirmedCount, previousDispatch.totalCount, previousDispatch.dispatchTimeline);
       this.emitSnapshot();
-      this.logger.info("[ROMANEIO] Esta imagem já teve mensagem aceita pelo WhatsApp. Recuperação duplicada cancelada.");
+      this.logger.info("[ROMANEIO] Tentativa anterior registrada. Reenvio automático cancelado para evitar duplicidade.");
       return false;
     }
 
@@ -3486,22 +3489,12 @@ export class BotService extends EventEmitter {
     void dispatchCycle?.then(() => {
       if (dispatchedAnalysisId && this.ocrRouteSelection.analysisId !== dispatchedAnalysisId) return;
       if (this.pendingOcrReconnectDispatch?.analysisId === dispatchedAnalysisId && this.pendingOcrReconnectDispatch) return;
-      if (this.ocrRouteSelection.dispatchState === "sent" || this.ocrRouteSelection.dispatchState === "failed") return;
+      if (this.ocrRouteSelection.dispatchState !== "sending") return;
       const route = dispatchedAnalysisId
         ? this.routeStore.all().find((item) => item.ocr?.analysisId === dispatchedAnalysisId)
         : undefined;
-      const sent = Boolean(route?.confirmedCount && route.confirmedCount > 0);
-      const awaitingAck = !sent && route?.dispatchTimeline && !route.dispatchTimeline.finishedAt;
-      this.ocrRouteSelection = {
-        ...this.ocrRouteSelection,
-        dispatchState: sent ? "sent" : awaitingAck ? "sending" : "failed",
-        dispatchCompletedAt: awaitingAck ? undefined : new Date().toISOString(),
-        message: sent
-          ? `${route!.confirmedCount} rota(s) enviada(s) com sucesso: ${dispatchedMessages.join(" | ")}.`
-          : awaitingAck ? "As mensagens foram encaminhadas. Aguardando a confirmação final do WhatsApp."
-            : "O ciclo terminou sem confirmação do WhatsApp. Confira o histórico antes de tentar novamente."
-      };
-      this.rememberCurrentOcrAnalysis();
+      if (route?.dispatchTimeline && !route.dispatchTimeline.finishedAt) return;
+      this.showOcrDispatchResult(route?.confirmedCount || 0, route?.totalCount || dispatchedMessages.length, route?.dispatchTimeline);
       this.emitSnapshot();
     }).catch((error) => {
       if (dispatchedAnalysisId && this.ocrRouteSelection.analysisId !== dispatchedAnalysisId) return;
@@ -4266,7 +4259,7 @@ export class BotService extends EventEmitter {
         };
         this.ocrRouteSelection = { ...this.ocrRouteSelection, timing: completedTiming };
         this.rememberCurrentOcrAnalysis();
-        this.logger.success(`[ROMANEIO] Tempo total da imagem até o último envio: ${completedTiming.totalMs}ms.`);
+        this.logger.info(`[ROMANEIO] Tempo da imagem até concluir a tentativa: ${completedTiming.totalMs}ms.`);
         this.emitSnapshot();
       }).catch(() => undefined);
     }
@@ -4335,13 +4328,33 @@ export class BotService extends EventEmitter {
     return route.id;
   }
 
+  private groupDispatchStatus(confirmed: number, total: number, timeline?: RouteDispatchTimeline) {
+    if (!confirmed) return "failed";
+    if (confirmed < total) return "partial";
+    return timeline?.deliveredMessages?.length === total ? "sent" : "accepted";
+  }
+
+  private showOcrDispatchResult(confirmed: number, total: number, timeline?: RouteDispatchTimeline) {
+    const dispatchState = this.groupDispatchStatus(confirmed, total, timeline);
+    const delivered = timeline?.deliveredMessages?.length || 0;
+    const message = dispatchState === "sent"
+      ? `Recebemos recibo de entrega no grupo para ${total}/${total} mensagem(ns).`
+      : dispatchState === "accepted"
+      ? `O WhatsApp aceitou ${confirmed}/${total}. Entrega no grupo confirmada para ${delivered}/${total}. Confira o grupo antes de reenviar.`
+      : dispatchState === "partial"
+      ? `O WhatsApp confirmou apenas ${confirmed}/${total}. Recibos de entrega no grupo · ${delivered}/${total}. Confira o grupo antes de reenviar.`
+      : "Nenhum envio confirmado pelo WhatsApp. Consulte a Timeline e confira o grupo antes de tentar novamente.";
+    this.ocrRouteSelection = { ...this.ocrRouteSelection, dispatchState, deliveryCount: delivered, dispatchCompletedAt: new Date().toISOString(), message };
+    this.rememberCurrentOcrAnalysis();
+  }
+
   private updateRouteDispatch(cycleId: number, confirmedCount: number, totalCount: number, dispatchTimeline?: RouteDispatchTimeline, finalizeQueue = false) {
     const routeId = this.activeRouteByCycle.get(cycleId);
     if (!routeId) return;
     const previousRoute = this.routeStore.all().find((route) => route.id === routeId);
     const patch: Parameters<RouteStore["update"]>[1] = {
       confirmedCount,
-      status: confirmedCount === totalCount ? "sent" : confirmedCount > 0 ? "partial" : "failed"
+      status: finalizeQueue ? this.groupDispatchStatus(confirmedCount, totalCount, dispatchTimeline) : "sending"
     };
     const sentMessageIds = this.routeMessageIdsByCycle.get(cycleId);
     if (sentMessageIds?.length) patch.sentMessageIds = sentMessageIds;
@@ -4349,15 +4362,7 @@ export class BotService extends EventEmitter {
     this.routeStore.update(routeId, patch);
     if (finalizeQueue && previousRoute?.ocr?.analysisId && previousRoute.ocr.analysisId === this.ocrRouteSelection.analysisId
       && this.pendingOcrReconnectDispatch?.analysisId !== previousRoute.ocr.analysisId) {
-      this.ocrRouteSelection = {
-        ...this.ocrRouteSelection,
-        dispatchState: confirmedCount > 0 ? "sent" : "failed",
-        dispatchCompletedAt: new Date().toISOString(),
-        message: confirmedCount > 0
-          ? `${confirmedCount}/${totalCount} rota(s) confirmada(s) pelo WhatsApp: ${previousRoute.messages.join(" | ")}.`
-          : "O WhatsApp não confirmou o envio da rota. Confira o histórico antes de tentar novamente."
-      };
-      this.rememberCurrentOcrAnalysis();
+      this.showOcrDispatchResult(confirmedCount, totalCount, dispatchTimeline);
     }
     if (finalizeQueue && confirmedCount > 0 && previousRoute?.mode === "target" && previousRoute.ocr
       && previousRoute.ocr.analysisId === this.lastOcrInsight?.analysisId) {
@@ -4367,10 +4372,10 @@ export class BotService extends EventEmitter {
     if (finalizeQueue) this.markQueuedDispatchFinished(cycleId, confirmedCount, totalCount);
     if (finalizeQueue && confirmedCount > 0 && previousRoute?.mode === "target" && previousRoute.status === "sending") {
       void this.sendSelfNotification([
-        "🚀 DISPARO REALIZADO",
+        "Resumo do disparo",
         `Grupo: ${previousRoute.groupName}`,
         `Confirmadas pelo WhatsApp: ${confirmedCount}/${totalCount}`,
-        `Mensagem(ns): ${previousRoute.messages.join(" | ")}`
+        `Com recibo no grupo: ${dispatchTimeline?.deliveredMessages?.length || 0}/${totalCount}`
       ].join("\n"));
     }
     this.emitSnapshot();
@@ -4577,7 +4582,7 @@ export class BotService extends EventEmitter {
             timeline.firstRelayCallMs = Math.max(0, calledAt - sendStartedAt);
           }
           this.addTimelineEvent(timeline, `Relay ${messageNumber} chamado`, calledAt, "info", String(fullMessage?.key?.id || ""));
-          this.trackOutboundRaceMessage(String(fullMessage?.key?.id || ""), cycleId, timeline, calledAt);
+          this.trackOutboundRaceMessage(jid, String(fullMessage?.key?.id || ""), messageNumber, cycleId, timeline, calledAt);
           const relay = this.relayPreparedMessage(sock, jid, fullMessage);
           if (index === 0 && speculativeSecondLane) releaseFirstMessageLane();
           await relay;
@@ -4585,9 +4590,14 @@ export class BotService extends EventEmitter {
         })();
 
         const finalPromise = firstAttempt
-          .catch((error) =>
-            this.retryTargetMessageAfterFailure(jid, mensagens[index], messageNumber, cycleId, error, timeline)
-          )
+          .catch((error) => {
+            if (error instanceof UnconfirmedSend) {
+              (timeline.unconfirmedMessages ??= []).push(messageNumber);
+              throw error;
+            }
+            this.outboundRaceTracking.delete(String(fullMessage?.key?.id || ""));
+            return this.retryTargetMessageAfterFailure(jid, mensagens[index], messageNumber, cycleId, error, timeline);
+          })
           .then((messageId) => {
             if (index === 0 && dispatchGateToken) {
               dispatchGateSettled = true;
@@ -4611,7 +4621,7 @@ export class BotService extends EventEmitter {
             }
             this.appendRouteMessageId(cycleId, messageId);
             this.addTimelineEvent(timeline, `Mensagem ${messageNumber} confirmada`, ackAt, "success");
-            this.logger.info(`Mensagem alvo ${messageNumber} aceita pelo servidor do WhatsApp. Aguardando retorno no grupo.`);
+            this.logger.info(`Mensagem alvo ${messageNumber} aceita pelo servidor do WhatsApp.`);
             return messageId;
           })
           .catch((error) => {
@@ -4637,6 +4647,7 @@ export class BotService extends EventEmitter {
           (error) => {
             const message = this.getErrorMessage(error);
             if (message === "ack-timeout") {
+              if (index === 0) releaseFirstMessageLane();
               timeline.timeoutUsed = true;
               this.addTimelineEvent(timeline, `ACK ${messageNumber} pendente`, Date.now(), "warning", `${TARGET_ACK_TIMEOUT_MS}ms sem confirmação`);
               return { status: "timeout" as const, messageNumber };
@@ -4658,13 +4669,11 @@ export class BotService extends EventEmitter {
         `Modo corrida: chamadas feitas em ${Date.now() - sendStartedAt}ms. ACK rápido ${quickConfirmed}/${mensagens.length}, pendente ${pendingAck}, falha rápida ${quickFailed}.`
       );
       this.performanceMetrics.activeQueue = pendingAck + quickFailed;
-      this.addTimelineEvent(timeline, "Chamadas finalizadas", Date.now(), pendingAck ? "warning" : "success", `${quickConfirmed}/${mensagens.length} ACK rápido`);
+      this.addTimelineEvent(timeline, "Chamadas finalizadas", Date.now(), pendingAck || quickFailed ? "warning" : "success", `${quickConfirmed}/${mensagens.length} ACK rápido`);
       this.updateRouteDispatch(cycleId, quickConfirmed, mensagens.length, timeline);
       this.emitSnapshot();
       this.addStatusEvent("dispatch", `${triggerLabelForEvent(trigger)} chamado: ${quickConfirmed}/${mensagens.length} ACK rápido, ${pendingAck} pendente.`);
-      this.stopMonitoringAfterTargetDispatch(cycleId);
-
-      void this.finishTargetDispatchInBackground({
+      await this.finishTargetDispatch({
         jobs: jobs.map((job) => job.finalPromise),
         cycleId,
         total: mensagens.length,
@@ -4672,9 +4681,8 @@ export class BotService extends EventEmitter {
         sendStartedAt,
         trigger,
         timeline
-      }).catch((error) => {
-        this.logger.error(`Falha ao concluir histórico do disparo: ${this.getErrorMessage(error)}`);
       });
+      this.stopMonitoringAfterTargetDispatch(cycleId);
     } catch (error) {
       if (dispatchGateToken && !dispatchGateSettled) {
         dispatchGateSettled = true;
@@ -4690,7 +4698,7 @@ export class BotService extends EventEmitter {
     }
   }
 
-  private async finishTargetDispatchInBackground(input: {
+  private async finishTargetDispatch(input: {
     jobs: Promise<PromiseSettledResult<string | false>>[];
     cycleId: number;
     total: number;
@@ -4713,6 +4721,7 @@ export class BotService extends EventEmitter {
       this.logger.warning(`Mensagem alvo ${messageNumber} não confirmou no modo corrida: ${message}`);
     });
 
+    confirmed = Math.max(confirmed, input.timeline.acceptedMessages?.length || 0);
     const finishedAt = Date.now();
     input.timeline.finishedAt = new Date(finishedAt).toISOString();
     input.timeline.totalDurationMs = Math.max(0, finishedAt - input.sendStartedAt);
@@ -4755,7 +4764,14 @@ export class BotService extends EventEmitter {
   ): Promise<string | false> {
     if (cycleId !== this.sendCycleId || this.stopping) return false;
     const firstMessage = this.getErrorMessage(error);
+    if (error instanceof UnconfirmedSend) throw error;
+    if (error instanceof RejectedSend) {
+      this.groupMetadataCache.delete(jid);
+      this.preparedSenderKeys?.invalidate(jid);
+      if (!["500", "503"].includes(error.code)) throw error;
+    }
     if (this.isConnectionUnavailableError(firstMessage)) {
+      if (this.hasUnresolvedRelay(cycleId) || this.acceptedMessageCountByCycle.get(cycleId)) throw error;
       this.deferOcrDispatchUntilReconnect(
         this.activeSendTrigger === "manual" ? "manual" : "automatic",
         cycleId
@@ -4763,7 +4779,7 @@ export class BotService extends EventEmitter {
       if (cycleId === this.sendCycleId) this.sendCycleId += 1;
       return false;
     }
-    if (!this.isRetryableSendError(firstMessage)) throw error;
+    if (!(error instanceof RejectedSend) && !this.isRetryableSendError(firstMessage)) throw error;
 
     timeline.retryUsed = true;
     const firstNotAcceptable = this.isNotAcceptableError(firstMessage);
@@ -4772,7 +4788,7 @@ export class BotService extends EventEmitter {
       this.scheduleNotAcceptableDiagnosis(jid, cycleId);
     }
 
-    const delays = firstNotAcceptable ? NOT_ACCEPTABLE_RETRY_DELAYS_MS : GENERIC_RETRY_DELAYS_MS;
+    const delays = error instanceof RejectedSend ? [250] : firstNotAcceptable ? NOT_ACCEPTABLE_RETRY_DELAYS_MS : GENERIC_RETRY_DELAYS_MS;
     for (let attempt = 0; attempt < delays.length; attempt += 1) {
       if (cycleId !== this.sendCycleId) return false;
       await this.delay(delays[attempt]);
@@ -4780,8 +4796,16 @@ export class BotService extends EventEmitter {
       try {
         this.addTimelineEvent(timeline, `Retry ${messageNumber}.${attempt + 1}`, Date.now(), "info", firstMessage);
         if (!this.sock) throw new Error("Não há conexão ativa para retry.");
-        const sent = await this.relayTextMessage(this.sock, jid, mensagem);
-        const messageId = String(sent?.key?.id || "");
+        const sent = this.buildRelayTextMessage(this.sock, jid, mensagem);
+        const messageId = String(sent.key.id);
+        this.trackOutboundRaceMessage(jid, messageId, messageNumber, cycleId, timeline, Date.now());
+        try {
+          await this.relayPreparedMessage(this.sock, jid, sent, false);
+        } catch (retryError) {
+          if (retryError instanceof UnconfirmedSend) (timeline.unconfirmedMessages ??= []).push(messageNumber);
+          else this.outboundRaceTracking.delete(messageId);
+          throw retryError;
+        }
         this.appendRouteMessageId(cycleId, messageId);
         return messageId || false;
       } catch (nextError) {
@@ -4892,11 +4916,18 @@ export class BotService extends EventEmitter {
     return fullMessage;
   }
 
-  private trackOutboundRaceMessage(messageId: string, cycleId: number, timeline: RouteDispatchTimeline, relayCalledAt: number) {
+  private trackOutboundRaceMessage(jid: string, messageId: string, number: number, cycleId: number, timeline: RouteDispatchTimeline, relayCalledAt: number) {
     if (!messageId) return;
-    this.outboundRaceTracking.set(messageId, { cycleId, timeline, relayCalledAt, routeId: this.activeRouteByCycle.get(cycleId) });
-    const cleanupTimer = setTimeout(() => this.outboundRaceTracking.delete(messageId), 60_000);
+    const tracking = { jid, number, cycleId, timeline, relayCalledAt, routeId: this.activeRouteByCycle.get(cycleId) };
+    this.outboundRaceTracking.set(messageId, tracking);
+    const cleanupTimer = setTimeout(() => {
+      if (this.outboundRaceTracking.get(messageId) === tracking) this.outboundRaceTracking.delete(messageId);
+    }, 5 * 60_000);
     cleanupTimer.unref?.();
+  }
+
+  private hasUnresolvedRelay(cycleId?: number) {
+    return cycleId !== undefined && [...this.outboundRaceTracking.values()].some((entry) => entry.cycleId === cycleId);
   }
 
   private attachRaceTrackingRoute(cycleId: number, routeId: string) {
@@ -4905,24 +4936,52 @@ export class BotService extends EventEmitter {
     }
   }
 
-  private recordOutboundGroupEcho(messages: any[]) {
-    for (const message of messages) {
-      const messageId = String(message?.key?.id || "");
-      const tracking = this.outboundRaceTracking.get(messageId);
-      if (!tracking) continue;
-      const receivedAt = Date.now();
-      const timeline = tracking.timeline;
-      if (!timeline.firstGroupEchoAt) {
-        timeline.firstGroupEchoAt = new Date(receivedAt).toISOString();
-        timeline.firstGroupEchoMs = Math.max(0, receivedAt - new Date(timeline.sendStartedAt).getTime());
-        this.performanceMetrics.lastFirstGroupEchoMs = timeline.firstGroupEchoMs;
-        this.addTimelineEvent(timeline, "Mensagem retornou pelo WhatsApp", receivedAt, "success", `${receivedAt - tracking.relayCalledAt}ms após o relay`);
-        this.logger.success(`Entrega confirmada no grupo pelo retorno do WhatsApp em ${receivedAt - tracking.relayCalledAt}ms.`);
-        if (tracking.routeId) this.routeStore.update(tracking.routeId, { dispatchTimeline: timeline });
-        this.emitSnapshot();
+  private recordGroupConfirmation(jid: string, id: string, delivered: boolean) {
+    const tracking = this.outboundRaceTracking.get(id);
+    if (!tracking || tracking.jid !== jid) return;
+    const { timeline, number, routeId } = tracking;
+    const accepted = timeline.acceptedMessages ??= [];
+    const receipts = timeline.deliveredMessages ??= [];
+    if (accepted.includes(number) && (!delivered || receipts.includes(number))) return;
+    const now = Date.now();
+    if (!accepted.includes(number)) {
+      accepted.push(number);
+      timeline.unconfirmedMessages = timeline.unconfirmedMessages?.filter((value) => value !== number);
+      if (!timeline.firstAckAt) {
+        timeline.firstAckAt = new Date(now).toISOString();
+        timeline.firstAckMs = Math.max(0, now - Date.parse(timeline.sendStartedAt));
+        timeline.ackWaitMs = Math.max(0, now - tracking.relayCalledAt);
       }
-      this.outboundRaceTracking.delete(messageId);
     }
+    if (delivered) {
+      receipts.push(number);
+      if (!timeline.firstGroupEchoAt) {
+        timeline.firstGroupEchoAt = new Date(now).toISOString();
+        timeline.firstGroupEchoMs = Math.max(0, now - Date.parse(timeline.sendStartedAt));
+        this.performanceMetrics.lastFirstGroupEchoMs = timeline.firstGroupEchoMs;
+      }
+      this.addTimelineEvent(timeline, `Recibo de entrega da mensagem ${number}`, now, "success");
+      this.logger.success(`Mensagem alvo ${number} com recibo de entrega no grupo.`);
+    } else if (timeline.finishedAt) {
+      this.addTimelineEvent(timeline, `Confirmação tardia da mensagem ${number}`, now, "success");
+    }
+    if (!routeId || !timeline.finishedAt) return;
+
+    // Late evidence belongs to the original attempt, even after another arm.
+    const route = this.routeStore.all().find((item) => item.id === routeId && item.groupJid === jid);
+    if (!route) return;
+    const confirmedCount = Math.max(route.confirmedCount, accepted.length);
+    const status = this.groupDispatchStatus(confirmedCount, route.totalCount, timeline);
+    const sentMessageIds = route.sentMessageIds.includes(id) ? route.sentMessageIds : [...route.sentMessageIds, id];
+    this.routeStore.update(routeId, { confirmedCount, status, sentMessageIds, dispatchTimeline: timeline });
+    const queued = this.dispatchQueueStore.all().find((item) => item.routeId === routeId);
+    if (queued && queued.confirmedCount !== confirmedCount) {
+      this.dispatchQueueStore.markFinished(queued.id, confirmedCount === route.totalCount ? "sent" : "partial", confirmedCount);
+    }
+    if (route.ocr?.analysisId && this.ocrRouteSelection.analysisId === route.ocr.analysisId) {
+      this.showOcrDispatchResult(confirmedCount, route.totalCount, timeline);
+    }
+    this.emitSnapshot();
   }
 
   private buildRelayTextMessage(sock: any, jid: string, mensagem: string) {
@@ -4938,12 +4997,13 @@ export class BotService extends EventEmitter {
     );
   }
 
-  private async relayPreparedMessage(sock: any, jid: string, fullMessage: any) {
-    await sock.relayMessage(jid, fullMessage.message, {
-      messageId: fullMessage.key.id,
-      useUserDevicesCache: true,
-      useCachedGroupMetadata: true
-    });
+  private relayPreparedMessage(sock: any, jid: string, fullMessage: any, useCache = true) {
+    const messageId = String(fullMessage?.key?.id || "");
+    return this.groupConfirmations.send(sock, jid, messageId, () => sock.relayMessage(jid, fullMessage.message, {
+      messageId,
+      useUserDevicesCache: useCache,
+      useCachedGroupMetadata: useCache
+    }));
   }
 
   private montarMensagens(config = this.configStore.load()) {
@@ -5902,6 +5962,7 @@ export class BotService extends EventEmitter {
 
   private disposeSocket(socket: any) {
     if (!socket) return;
+    this.groupConfirmations.detach(socket);
     try {
       socket.ev?.removeAllListeners?.("creds.update");
       socket.ev?.removeAllListeners?.("connection.update");

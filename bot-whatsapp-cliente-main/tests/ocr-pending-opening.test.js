@@ -97,7 +97,7 @@ test("rota confirmada dispara na abertura mesmo sem ter recebido o fechamento an
   assert.equal(Date.parse(sends[0].timeline.eventDetectedAt), receivedAt);
   assert.equal(bot.ocrRouteSelection.dispatchState, "sending");
   ack.resolve(); await bot.activeSendCycle; await tick();
-  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  assert.equal(bot.ocrRouteSelection.dispatchState, "accepted");
   assert.equal(bot.routeStore.all()[0].confirmedCount, 1);
 });
 
@@ -135,7 +135,7 @@ test("reconexão com grupo aberto também atualiza o resultado da imagem", async
   assert.equal(sends.length, 1);
   assert.equal(bot.ocrRouteSelection.dispatchState, "sending");
   ack.resolve(); await bot.activeSendCycle; await tick();
-  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  assert.equal(bot.ocrRouteSelection.dispatchState, "accepted");
 });
 
 test("abertura repetida e mensagem de aviso não duplicam a rota nem cancelam o ciclo em envio", async t => {
@@ -148,7 +148,7 @@ test("abertura repetida e mensagem de aviso não duplicam a rota nem cancelam o 
   assert.equal(sends.length, 1);
   assert.equal(bot.sendCycleId, cycleId);
   ack.resolve(); await bot.activeSendCycle; await tick();
-  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  assert.equal(bot.ocrRouteSelection.dispatchState, "accepted");
 });
 
 test("metadados atrasados de grupo fechado não sobrescrevem a abertura já recebida", async t => {
@@ -219,7 +219,7 @@ test("uma rota manual já aceita pela mesma análise não é enviada novamente",
   bot.ocrRouteSelection.dispatchState = "waiting";
   assert.equal(await bot.dispatchPreparedOcrIfGroupOpen("manual"), false);
   assert.equal(sends.length, 1);
-  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  assert.equal(bot.ocrRouteSelection.dispatchState, "accepted");
 });
 
 test("parar enquanto os metadados carregam cancela a rota pendente", async t => {
@@ -246,7 +246,7 @@ test("confirmação de envio atrasada atualiza a imagem sem antecipar falha", as
   assert.equal(bot.ocrRouteSelection.dispatchState, "sending");
   current.timeline.finishedAt = new Date().toISOString();
   bot.updateRouteDispatch(current.cycleId, 1, 1, current.timeline, true);
-  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  assert.equal(bot.ocrRouteSelection.dispatchState, "accepted");
 });
 
 test("falha final de envio aparece como falha e não volta a aguardando", async t => {

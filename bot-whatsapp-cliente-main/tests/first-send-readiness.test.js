@@ -44,6 +44,7 @@ test("presença lenta não segura a preparação das chaves nem o gatilho de abe
   bot.prepareSendPlan = () => true;
   bot.rebuildPreparedRelayMessages = () => { bot.preparedRelayMessages = [{ key: { id: "fixture-first" }, message: { conversation: "Cliente D-16" } }]; };
   bot.sock.relayMessage = async () => { sends++; await ack.promise; };
+  require("./helpers/whatsapp-ack").acknowledgeRelays(bot.sock);
   const warming = bot.runWarmKeepAlive("armado").then(result => { completed = true; return result; });
   await tick();
   assert.equal(prepared, true); assert.equal(completed, false);
