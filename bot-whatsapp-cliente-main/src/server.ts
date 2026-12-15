@@ -1409,10 +1409,11 @@ function startDailySessionReset() {
     console.log(`Reset diário de segurança agendado para: ${nextRun}`);
 
     setTimeout(async () => {
-      console.log("Reset diário: renovando conexões e restaurando monitoramentos ativos.");
+      console.log("Reset diário limitado a conexões ociosas.");
       await Promise.all(Array.from(bots.values()).map(async (bot) => {
-        if (bot.getSnapshot().status === "disconnected") return;
-        await bot.restart().catch(() => undefined);
+        const snapshot = bot.getSnapshot();
+        if (snapshot.status !== "connected" || snapshot.monitoringEnabled || bot.isCriticalDispatchActive()) return;
+        await bot.restart({ idleOnly: true }).catch(() => undefined);
       }));
       scheduleNext();
     }, delay);

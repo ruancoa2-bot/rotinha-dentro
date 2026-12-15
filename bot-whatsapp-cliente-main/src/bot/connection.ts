@@ -150,6 +150,8 @@ const HIGH_PERFORMANCE_PROFILE = process.env.BOT_PERFORMANCE_PROFILE === "high"
 const RECONNECT_DELAY_MS = 5000;
 const MAX_RECONNECT_DELAY_MS = 300000;
 const HEALTH_CHECK_INTERVAL_MS = 25000;
+const SOCKET_STALL_MS = 3 * HEALTH_CHECK_INTERVAL_MS;
+const SOCKET_RECOVERY_COOLDOWN_MS = 5 * 60_000;
 const DEFAULT_KEEP_ALIVE_INTERVAL_MS = 300000;
 const RACE_KEEP_ALIVE_INTERVAL_MS = HIGH_PERFORMANCE_PROFILE ? 5000 : 10000;
 const FULL_METADATA_KEEP_ALIVE_INTERVAL_MS = (HIGH_PERFORMANCE_PROFILE ? 2 : 4) * 60 * 1000;
@@ -257,7 +259,6 @@ export class BotService extends EventEmitter {
   private preparedTargetDispatchMode: BotConfig["targetDispatchMode"] = "manual";
   private pendingOcrMessages: string[] = [];
   private pendingOcrDispatchTrigger: "manual" | "automatic" = "automatic";
-  private pendingOcrOpenCheckRunning = false;
   private pendingOcrReconnectDispatch?: {
     analysisId?: string;
     trigger: "manual" | "automatic";
@@ -372,6 +373,7 @@ export class BotService extends EventEmitter {
   private socketProbe?: { socket: any; promise: Promise<void> };
   private lastSocketActivityAt = 0;
   private socketProbeFailures = 0;
+  private lastSocketAlertAt = 0;
   private lastSocketRecoveryAt = 0;
   private socketRecoveryCount = 0;
   private removeSocketActivityListener?: () => void;
@@ -1371,7 +1373,10 @@ export class BotService extends EventEmitter {
     await this.logger.flush();
   }
 
-  async restart() {
+  async restart(options?: { idleOnly?: boolean }) {
+    // Recheck in the worker in case the bot was armed after the server snapshot.
+    if (options?.idleOnly && (this.status !== "connected" || this.monitoringEnabled
+      || this.criticalDispatchInProgress || this.activeSendCycle || this.hasQueuedRouteImageWork())) return;
     if (!this.isRunning()) {
       this.logger.warning("Não há conexão ativa para reiniciar. Use Conectar WhatsApp.");
       return;
@@ -1997,7 +2002,7 @@ export class BotService extends EventEmitter {
     this.qrReceivedInCurrentConnection = false;
     this.clearQrCode();
     this.estadoInicialDoGrupoCapturado = false;
-    this.grupoJaFechouDepoisDoInicio = false;
+    if (!this.monitoringEnabled) this.grupoJaFechouDepoisDoInicio = false;
     this.clearReconnectTimer();
     this.setStatus(this.reconnectAttempts > 0 ? "reconnecting" : "connecting");
     this.error = "";
@@ -2152,6 +2157,10 @@ export class BotService extends EventEmitter {
     }
 
     if (connection === "open") {
+      const openedSocket = this.sock;
+      const closedBeforeReconnect = this.grupoJaFechouDepoisDoInicio;
+      const cycleBeforeReconnect = this.sendCycleId;
+      const current = () => !this.stopping && connectionId === this.activeConnectionId && this.sock === openedSocket;
       this.authWasRegistered = true;
       this.unknownDisconnects = 0;
       this.reconnectAttempts = 0;
@@ -2160,6 +2169,7 @@ export class BotService extends EventEmitter {
       this.socketProbeFailures = 0;
       this.clearQrCode(false);
       this.setStatus("connected");
+      if (this.monitoringEnabled) this.startHealthCheck();
       this.addStatusEvent("connected", "WhatsApp conectado.");
       this.logger.success("WhatsApp conectado.");
       if (this.selectedWhatsAppVersion) {
@@ -2170,21 +2180,43 @@ export class BotService extends EventEmitter {
 
       try {
         this.reportPendingDispatchesAfterBoot();
-        await this.loadGroups();
-        await this.resolveConfiguredGroup();
+        const armedGroup = this.monitoringEnabled && this.getActiveMonitoringGroup().jid;
+        // Recover the armed target first. Listing every chat can stall or fail
+        // on reconnect and must not disable an already configured target.
+        if (armedGroup) {
+          this.prepareSendPlan();
+        } else {
+          await this.loadGroups();
+          if (!current()) return;
+          await this.resolveConfiguredGroup();
+          if (!current()) return;
+        }
         const reconnectWarmup = this.startWarmKeepAlive("reconexão");
         if (this.monitoringEnabled) {
           await this.captureInitialGroupState();
-          this.startHealthCheck();
+          if (!current() || !this.monitoringEnabled) return;
           if (this.groupState !== "open") {
             await this.waitForInitialInternalWarmup(reconnectWarmup);
           }
+          if (!current() || !this.monitoringEnabled) return;
           this.logger.success("Monitoramento restaurado após reconexão.");
           const recoveryHandled = await this.resumeOcrDispatchAfterReconnect();
-          if (!recoveryHandled) this.dispatchIfGroupAlreadyOpen("reconexão");
+          if (!current() || !this.monitoringEnabled) return;
+          // Reconnecting to an already open chat is not a new opening for
+          // manual codes. Only resume a known close that hasn't fired yet.
+          if (!recoveryHandled && (this.preparedTargetDispatchMode === "ocr"
+            || (closedBeforeReconnect && this.sendCycleId === cycleBeforeReconnect))) {
+            this.dispatchIfGroupAlreadyOpen("reconexão");
+          }
+        }
+        if (armedGroup && !this.groups.length && !this.activeSendCycle) {
+          void this.loadGroups().catch(error => {
+            if (current()) this.logger.warning(`Lista de grupos indisponível. Monitoramento mantido no grupo salvo. ${this.getErrorMessage(error)}`);
+          });
         }
         this.logger.info("Aguardando abertura do grupo.");
       } catch (error) {
+        if (!current()) return;
         this.error = this.getErrorMessage(error);
         this.setStatus("error");
         this.logger.error(this.error);
@@ -2211,7 +2243,11 @@ export class BotService extends EventEmitter {
         if (interruptedCycleId && interruptedCycleId === this.sendCycleId) this.sendCycleId += 1;
       }
       this.sock = undefined;
-      this.invalidateInternalWarmState();
+      this.invalidateInternalWarmState(true);
+      this.groupMetadataCache.clear();
+      this.groupStateRevision++;
+      this.groupState = "unknown";
+      this.pendingOcrOpeningContext = undefined;
       this.clearQrCode(false);
       this.clearHealthCheckTimer();
       this.clearWarmKeepAliveTimer();
@@ -2220,7 +2256,7 @@ export class BotService extends EventEmitter {
       await this.flushCreds().catch((error) => {
         this.logger.warning(`Falha ao persistir sessão ao fechar o socket: ${this.getErrorMessage(error)}`);
       });
-      if (this.stopping) return;
+      if (this.stopping || connectionId !== this.activeConnectionId || this.sock) return;
 
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
       const errorMessage = this.getErrorMessage(lastDisconnect?.error);
@@ -2402,7 +2438,9 @@ export class BotService extends EventEmitter {
   }
 
   private async loadGroups() {
-    const grupos = await this.sock.groupFetchAllParticipating();
+    const socket = this.sock;
+    const grupos = await this.withTimeout<any>(socket.groupFetchAllParticipating(), SOCKET_QUERY_TIMEOUT_MS, "Tempo esgotado ao listar grupos.");
+    if (socket !== this.sock || this.stopping) return;
     const listaGrupos = (Object.values(grupos) as any[])
       .map((grupo) => ({
         id: String(grupo.id || ""),
@@ -2601,6 +2639,7 @@ export class BotService extends EventEmitter {
       this.logger.info(`⚠️ ${activeGroup.label} já estava aberto desde o início. Aguardando próximo ciclo de fechamento e reabertura...`);
       return;
     }
+    if (this.sock?.ws?.isOpen === false) return;
     const cycleId = ++this.sendCycleId;
     this.grupoJaFechouDepoisDoInicio = false;
     this.enviarMensagensRapidas(cycleId, this.monitoringMode === "test" ? "warmup" : "automatic", eventReceivedAt, "group_update");
@@ -2710,7 +2749,7 @@ export class BotService extends EventEmitter {
         this.groupStateRevision++;
         this.lastOpeningSignalAt = eventReceivedAt;
         this.groupState = "open";
-        if (!this.grupoJaFechouDepoisDoInicio) {
+        if (this.sock?.ws?.isOpen === false || !this.grupoJaFechouDepoisDoInicio) {
           this.logger.info(
             "Palavra de abertura detectada, mas o grupo ainda não fechou após o bot iniciar. Nenhuma mensagem enviada."
           );
@@ -3440,7 +3479,7 @@ export class BotService extends EventEmitter {
       return false;
     }
 
-    if (this.status !== "connected" || !this.sock) {
+    if (this.status !== "connected" || !this.sock || this.sock.ws?.isOpen === false) {
       this.deferOcrDispatchUntilReconnect(trigger);
       return false;
     }
@@ -3481,7 +3520,7 @@ export class BotService extends EventEmitter {
       }
       return false;
     }
-    if (this.status !== "connected" || !this.sock) {
+    if (this.status !== "connected" || !this.sock || this.sock.ws?.isOpen === false) {
       this.deferOcrDispatchUntilReconnect(trigger);
       return false;
     }
@@ -4857,9 +4896,9 @@ export class BotService extends EventEmitter {
     return false;
   }
 
-  private withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  private withTimeout<T>(promise: Promise<T>, timeoutMs: number, message = "ack-timeout"): Promise<T> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("ack-timeout")), timeoutMs);
+      const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
       promise.then(
         (value) => {
           clearTimeout(timer);
@@ -5230,7 +5269,7 @@ export class BotService extends EventEmitter {
   private startHealthCheck() {
     this.clearHealthCheckTimer();
     this.healthCheckTimer = setInterval(() => {
-      void this.runHealthCheck();
+      void this.runHealthCheck().catch(error => this.logger.warning(`[WhatsApp] Falha ao verificar a conexão. ${this.getErrorMessage(error)}`));
     }, HEALTH_CHECK_INTERVAL_MS);
   }
 
@@ -5301,13 +5340,13 @@ export class BotService extends EventEmitter {
     if (reason === "timer" && this.monitoringEnabled && this.monitoringMode === "target"
       && this.preparedTargetDispatchMode === "ocr" && this.pendingOcrMessages.length
       && this.ocrRouteSelection.status === "confirmed" && this.ocrRouteSelection.dispatchState === "waiting") {
-      if (this.pendingOcrOpenCheckRunning) return false;
-      this.pendingOcrOpenCheckRunning = true;
+      // runWarmKeepAlive already coalesces checks for this socket and group.
+      // A query on a previous connection must never lock the new one.
       try {
         if (await this.dispatchPreparedOcrIfGroupOpen(this.pendingOcrDispatchTrigger, { openingSignal: "metadata_check", refreshState: true })) return true;
       } catch (error) {
         this.logger.warning(`[IA] Falha na checagem de abertura da rota pendente: ${this.getErrorMessage(error)}`);
-      } finally { this.pendingOcrOpenCheckRunning = false; }
+      }
       if (!current() || !this.monitoringEnabled || this.activeSendCycle) return false;
     }
     const nextInterval = this.getWarmKeepAliveIntervalMs(config);
@@ -5505,29 +5544,62 @@ export class BotService extends EventEmitter {
   private async runHealthCheck() {
     if (!this.monitoringEnabled || this.status !== "connected" || !this.sock) return;
     if (this.criticalDispatchInProgress || this.activeSendCycle) return;
+    const socket = this.sock;
+    const connectionId = this.activeConnectionId;
+    const current = () => socket === this.sock && connectionId === this.activeConnectionId && !this.stopping
+      && this.monitoringEnabled && this.status === "connected" && !this.criticalDispatchInProgress && !this.activeSendCycle;
 
     try {
       this.performanceMetrics.eventLoopLagMs = await this.measureEventLoopLag();
-      // O aquecimento dedicado já mantém o alvo pronto. Evite repetir leitura de
-      // configuração, metadados e envelopes em outro timer durante a corrida.
+      if (!current()) return;
       if (this.monitoringMode === "target") {
-        if (this.sock?.ws && this.sock.ws.isOpen === false) {
+        if (socket.ws?.isOpen === false) {
           throw new Error("WebSocket do WhatsApp não está aberto.");
+        }
+        // Independent of group warmup, which can itself be waiting for a reply.
+        // Normal inbound traffic already proves the connection is alive.
+        if (this.lastSocketActivityAt && Date.now() - this.lastSocketActivityAt >= HEALTH_CHECK_INTERVAL_MS) {
+          await this.measureSocketRtt();
+          if (!current()) return;
+          if (this.socketProbeFailures > 0 && Date.now() - this.lastSocketActivityAt >= HEALTH_CHECK_INTERVAL_MS) {
+            throw new Error("WhatsApp sem resposta à verificação de conexão.");
+          }
         }
       } else {
         await this.prewarmConnection();
       }
-      this.consecutiveHealthCheckFailures = 0;
+      if (current()) this.consecutiveHealthCheckFailures = 0;
     } catch (error) {
+      if (!current()) return;
       this.consecutiveHealthCheckFailures += 1;
       const detail = this.getErrorMessage(error);
+      if (this.shouldRecoverArmedSocket(socket)) {
+        this.lastSocketRecoveryAt = Date.now();
+        this.logger.warning(`[WhatsApp] ${detail} Reconectando com a sessão salva e mantendo o bot armado.`);
+        // Use the normal transport-loss flow. stop/restart would clear pending
+        // pictures and routes. Never log out or clear credentials here.
+        await this.handleConnectionUpdate({
+          connection: "close",
+          lastDisconnect: { error: new Boom(detail, { statusCode: 408 }) }
+        }, connectionId);
+        return;
+      }
       if (this.consecutiveHealthCheckFailures === 1 || this.consecutiveHealthCheckFailures % 3 === 0) {
-        this.logger.warning(
-          `Verificação de aquecimento falhou ${this.consecutiveHealthCheckFailures}x: ${detail}. ` +
-          "Mantive a sessão ativa; a reconexão ocorrerá somente se o WhatsApp fechar o socket."
-        );
+        this.logger.warning(`[WhatsApp] Falha de conexão em ${this.consecutiveHealthCheckFailures} verificação(ões). ${detail} Aguardando nova verificação.`);
       }
     }
+  }
+
+  private shouldRecoverArmedSocket(socket: any) {
+    const now = Date.now();
+    if (process.env.BOT_SOCKET_WATCHDOG === "false" || this.monitoringMode !== "target"
+      || this.consecutiveHealthCheckFailures < 2 || this.criticalDispatchInProgress || this.activeSendCycle
+      || this.routeImageBatchProcessing || now - this.lastOpeningSignalAt < 15_000
+      || (this.lastSocketRecoveryAt && now - this.lastSocketRecoveryAt < SOCKET_RECOVERY_COOLDOWN_MS)) return false;
+    // A missing close notification can leave queued photos waiting forever.
+    if (socket.ws?.isOpen === false) return true;
+    return Boolean(this.lastSocketActivityAt && now - this.lastSocketActivityAt >= SOCKET_STALL_MS
+      && this.socketProbeFailures >= 3 && !this.processingImageIds.size && this.ocrRouteSelection.status !== "analyzing");
   }
 
   private measureEventLoopLag() {
@@ -5795,6 +5867,7 @@ export class BotService extends EventEmitter {
   }
 
   private async probeSocket(socket: any) {
+    const lastActivity = this.lastSocketActivityAt;
     const startedAt = process.hrtime.bigint();
     try {
       const query = socket.query({
@@ -5807,13 +5880,15 @@ export class BotService extends EventEmitter {
         },
         content: [{ tag: "ping", attrs: {} }]
       }, 1_500);
-      await this.withTimeout(query, 1_500);
+      // Baileys can resolve a timed-out query without a response node.
+      const response = await this.withTimeout(query, 1_500);
+      if (response == null) throw new Error("Ping sem resposta.");
       if (this.sock !== socket || this.stopping) return;
       this.lastSocketRttMs = roundMetric(Number(process.hrtime.bigint() - startedAt) / 1_000_000);
       this.lastSocketActivityAt = Date.now();
       this.socketProbeFailures = 0;
     } catch {
-      if (this.sock !== socket || this.stopping) return;
+      if (this.sock !== socket || this.stopping || this.lastSocketActivityAt !== lastActivity) return;
       this.lastSocketRttMs = undefined;
       this.socketProbeFailures++;
       this.recoverUnresponsiveSocket(socket);
@@ -5822,17 +5897,17 @@ export class BotService extends EventEmitter {
 
   private recoverUnresponsiveSocket(socket: any) {
     const now = Date.now();
-    // Passive IQ probes are diagnostic only. Baileys websocket keepalive owns
-    // transport recovery; ending a live socket here can cause needless drops.
+    // A passive probe alone is diagnostic. Only independent health checks
+    // with sustained loss of traffic can initiate connection recovery.
     if (process.env.BOT_SOCKET_WATCHDOG === "false" || this.sock !== socket || this.stopping || this.status !== "connected"
       || this.socketProbeFailures < 3 || !this.lastSocketActivityAt || now - this.lastSocketActivityAt < 45_000
       || this.groupState !== "closed" || this.criticalDispatchInProgress || this.activeSendCycle
       || this.processingImageIds.size || this.ocrRouteSelection.status === "analyzing"
       || now - this.lastOpeningSignalAt < 15_000
-      || (this.lastSocketRecoveryAt && now - this.lastSocketRecoveryAt < 300_000)) return;
-    this.lastSocketRecoveryAt = now;
+      || (this.lastSocketAlertAt && now - this.lastSocketAlertAt < SOCKET_RECOVERY_COOLDOWN_MS)) return;
+    this.lastSocketAlertAt = now;
     this.socketRecoveryCount++;
-    this.logger.warning("Three passive probes failed in a quiet group. Keeping the socket open; WhatsApp keepalive owns transport recovery.");
+    this.logger.warning("[WhatsApp] Três consultas sem resposta. Verificando se a conexão ainda recebe dados.");
   }
   private getReadinessChecks(): BotReadinessCheck[] {
     const config = this.configStore.load();
@@ -6127,7 +6202,7 @@ export class BotService extends EventEmitter {
   private async fetchGroupMetadata(jid: string, socket: any, generation: number) {
     try {
       const revision = this.groupStateRevision;
-      let metadata = await socket.groupMetadata(jid);
+      let metadata = await this.withTimeout<any>(socket.groupMetadata(jid), SOCKET_QUERY_TIMEOUT_MS, "Tempo esgotado ao consultar o grupo.");
       if (socket !== this.sock || generation !== this.warmGeneration || this.stopping) return undefined;
       if (metadata && jid === this.preparedTargetJid && revision !== this.groupStateRevision && this.groupState !== "unknown") {
         metadata = { ...metadata, announce: this.groupState === "closed" };

@@ -141,7 +141,7 @@ export class BotProcessProxy extends EventEmitter {
 
   start() { this.recoveryIntent = undefined; return this.call("start"); }
   stop() { this.recoveryIntent = { running: false, monitoringEnabled: false }; return this.call("stop"); }
-  restart() { return this.call("restart"); }
+  restart(options?: { idleOnly?: boolean }) { return this.call("restart", options); }
   clearSession() { return this.call("clearSession"); }
   refreshQrCode() { return this.call("refreshQrCode"); }
   factoryReset() { return this.call("factoryReset"); }

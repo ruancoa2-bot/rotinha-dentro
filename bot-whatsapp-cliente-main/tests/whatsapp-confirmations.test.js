@@ -66,6 +66,200 @@ function fixture(t, count = 1) {
   }};
 }
 
+function overnight(t) {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-14T23:59:00-03:00") });
+  const { bot, sock } = fixture(t);
+  bot.armedAt = bot.lastSocketActivityAt = Date.now();
+  bot.groupState = "closed";
+  bot.trackSocketActivity(sock);
+  sock.ws.isOpen = true;
+  sock.groupMetadata = async () => ({ id: group, announce: true });
+  sock.generateMessageTag = () => "ping";
+  const reconnects = [];
+  bot.scheduleReconnect = fresh => { reconnects.push(fresh); bot.status = "reconnecting"; };
+  t.after(() => bot.removeSocketActivityListener?.());
+  return { bot, sock, reconnects, check: async () => {
+    t.mock.timers.tick(25_000);
+    await bot.runHealthCheck();
+  } };
+}
+
+test("rota de ontem permanece pronta por oito horas com tráfego saudável e sai uma vez na abertura", async t => {
+  const { bot, sock, reconnects } = overnight(t);
+  let pings = 0;
+  sock.query = async () => { pings++; return {}; };
+  for (let i = 0; i < 8 * 60 * 60 / 25; i++) {
+    t.mock.timers.tick(25_000);
+    sock.ws.emit("message", Buffer.from("keepalive"));
+    const before = pings;
+    await bot.runHealthCheck();
+    assert.equal(pings, before);
+    // Regular warmup has its own RTT probe independent of the health check.
+    if (i % 12 === 0) await bot.runWarmKeepAlive("timer");
+  }
+  assert.ok(pings > 0);
+  assert.deepEqual(reconnects, []);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+  assert.equal(sock.calls.length, 0);
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  await tick();
+  assert.equal(sock.calls.length, 1);
+  sock.receipt(sock.calls[0].messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+});
+
+test("reset diário revalida o estado no worker e preserva a rota armada na virada do dia", async t => {
+  const { bot, sock } = overnight(t);
+  let stops = 0;
+  bot.stop = async () => { stops++; };
+  bot.start = async () => {};
+  t.mock.timers.tick(60_000);
+  await bot.restart({ idleOnly: true });
+  assert.equal(stops, 0);
+  assert.equal(bot.sock, sock);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente A-1"]);
+  bot.monitoringEnabled = false;
+  bot.criticalDispatchInProgress = true;
+  await bot.restart({ idleOnly: true });
+  assert.equal(stops, 0);
+  bot.criticalDispatchInProgress = false;
+  await bot.restart({ idleOnly: true });
+  assert.equal(stops, 1);
+});
+
+test("recuperar o manual só dispara se o grupo estava fechado antes da queda", async t => {
+  for (const wasClosed of [false, true]) {
+    const { bot, sock } = fixture(t);
+    bot.configStore.save({ targetDispatchMode: "manual", codigosMensagensAlvo: ["A-1"] });
+    bot.pendingOcrMessages = [];
+    bot.preparedTargetDispatchMode = "manual";
+    bot.grupoJaFechouDepoisDoInicio = wasClosed;
+    bot.groupState = "unknown";
+    bot.groups = [{ id: group, name: "Rotas" }];
+    sock.groupMetadata = async () => ({ id: group, announce: false });
+    await bot.handleConnectionUpdate({ connection: "open" }, ++bot.activeConnectionId);
+    await tick();
+    assert.equal(sock.calls.length, wasClosed ? 1 : 0);
+    if (wasClosed) {
+      sock.receipt(sock.calls[0].messageId);
+      await bot.activeSendCycle;
+    }
+  }
+});
+
+test("silêncio persistente com ping vazio recupera a sessão, conserva a foto e aguarda a abertura real", async t => {
+  const { bot, sock, reconnects, check } = overnight(t);
+  const armedAt = bot.armedAt;
+  sock.query = async () => undefined;
+  bot.groupMetadataCache.set(group, { id: group, announce: false });
+  bot.lastGroupCryptoWarmAt = Date.now();
+  await check();
+  await check();
+  assert.equal(bot.socketProbeFailures, 2);
+  assert.deepEqual(reconnects, []);
+  await check();
+  assert.deepEqual(reconnects, [false]);
+  assert.equal(bot.status, "reconnecting");
+  assert.equal(bot.groupState, "unknown");
+  assert.equal(bot.lastGroupCryptoWarmAt, 0);
+  assert.equal(bot.groupMetadataCache.has(group), false);
+  assert.equal(bot.pendingOcrReconnectDispatch.analysisId, "photo");
+  assert.equal(bot.armedAt, armedAt);
+  assert.equal(sock.calls.length, 0);
+
+  const next = transport();
+  next.groupMetadata = async () => ({ id: group, announce: true });
+  next.groupFetchAllParticipating = async () => { throw new Error("list timed out"); };
+  bot.sock = next;
+  await bot.handleConnectionUpdate({ connection: "open" }, ++bot.activeConnectionId);
+  await tick();
+  assert.equal(bot.status, "connected");
+  assert.equal(bot.monitoringEnabled, true);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente A-1"]);
+  assert.equal(next.calls.length, 0);
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  await tick();
+  assert.equal(next.calls.length, 1);
+  assert.equal(next.calls[0].content.conversation, "Cliente A-1");
+  next.receipt(next.calls[0].messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  assert.deepEqual(reconnects, [false]);
+});
+
+test("conexão fechada sem evento não gasta o disparo e recupera mesmo com foto aguardando download", async t => {
+  const { bot, sock, reconnects, check } = overnight(t);
+  sock.ws.isOpen = false;
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  await tick();
+  assert.equal(sock.calls.length, 0);
+  assert.equal(bot.getRoutes().length, 0);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+  bot.processingImageIds.add("b");
+  bot.pendingRouteImageBatch = [{ messageId: "b", groupJid: group, msg: {} }];
+  await check();
+  assert.deepEqual(reconnects, []);
+  await check();
+  assert.deepEqual(reconnects, [false]);
+  assert.equal(bot.pendingRouteImageBatch[0].messageId, "b");
+  assert.equal(bot.monitoringEnabled, true);
+});
+
+test("tráfego volta antes da terceira falha e o bot armado evita reconexão desnecessária", async t => {
+  const { bot, sock, reconnects, check } = overnight(t);
+  sock.query = async () => { throw new Error("timeout"); };
+  await check();
+  await check();
+  sock.ws.emit("message", Buffer.from("new frame"));
+  sock.query = async () => ({ tag: "iq" });
+  await check();
+  assert.equal(bot.socketProbeFailures, 0);
+  assert.equal(bot.consecutiveHealthCheckFailures, 0);
+  assert.deepEqual(reconnects, []);
+  assert.equal(bot.sock, sock);
+});
+
+test("uma consulta travada do grupo expira e a verificação seguinte consegue despachar", async t => {
+  const { bot, sock } = fixture(t);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse("2026-12-14T23:59:55-03:00") });
+  bot.groupState = "closed";
+  sock.groupMetadata = () => new Promise(() => {});
+  const checking = bot.dispatchPreparedOcrIfGroupOpen("automatic");
+  t.mock.timers.tick(15_001);
+  assert.equal(await checking, false);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+  assert.equal(bot.metadataRequests.size, 0);
+  sock.groupMetadata = async () => ({ id: group, announce: false });
+  assert.equal(await bot.runWarmKeepAlive("timer"), true);
+  await tick();
+  assert.equal(sock.calls.length, 1);
+  sock.receipt(sock.calls[0].messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  t.mock.timers.reset();
+});
+
+test("a verificação pendente não fecha uma conexão que começou a enviar", async t => {
+  const { bot, sock, reconnects, check } = overnight(t);
+  sock.query = async () => undefined;
+  await check();
+  await check();
+  let finish;
+  sock.query = () => new Promise(resolve => { finish = resolve; });
+  const pending = check();
+  await tick();
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  finish(undefined);
+  await pending;
+  assert.deepEqual(reconnects, []);
+  assert.equal(sock.calls.length, 1);
+  sock.receipt(sock.calls[0].messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+});
+
 test("imagem pronta com grupo fechado só vai ao WhatsApp na abertura e só mostra entrega com recibo", async t => {
   const { bot, sock } = fixture(t);
   bot.groupState = "closed";
