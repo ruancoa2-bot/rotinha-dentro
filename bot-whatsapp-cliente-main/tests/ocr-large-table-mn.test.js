@@ -145,7 +145,7 @@ test("foto real de 27/11 libera M-22 automaticamente e preserva N-27, N-23 e M-8
       bot.downloadRouteImage=async()=>fs.readFileSync(path.join(__dirname,"fixtures","nov27-route-table.png"));
       bot.createRouteImagePreview=async()=>undefined;
       bot.rebuildPreparedRelayMessages=(_jid,messages)=>{bot.preparedRelayMessages=messages.map((text,i)=>({key:{id:`fixture-${i}`},message:{conversation:text}}));};
-      bot.sock={relayMessage:async(_jid,message)=>{sent.push(message.conversation);}};
+      bot.sock={groupMetadata:async()=>({announce:true}),relayMessage:async(_jid,message)=>{sent.push(message.conversation);}};
       require("./helpers/whatsapp-ack").acknowledgeRelays(bot.sock);
       isolated.readRouteImageOcrWithoutBlockingSocket=async(_file,options)=>{calls.push(options.maxReadings);return structuredClone(ocr);};
       await bot.processRouteImageBatch([{messageId:"fixture-image",groupJid:"fixture@g.us",msg:{}}],1);
@@ -153,6 +153,10 @@ test("foto real de 27/11 libera M-22 automaticamente e preserva N-27, N-23 e M-8
       assert.equal(bot.ocrRouteSelection.status,"confirmed"); assert.equal(bot.ocrRouteSelection.dispatchState,"waiting");
       assert.deepEqual(bot.pendingOcrMessages,["Cliente M-22"]);
       assert.ok(bot.ocrRouteSelection.options.every(option=>option.passedFilters&&!option.manualOnly));
+      await bot.handleMessages([{key:{remoteJid:"fixture@g.us"},message:{conversation:"Ainda não abriu"}}],bot.activeConnectionId);
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.deepEqual(sent,[]);
+      assert.equal(bot.ocrRouteSelection.dispatchState,"waiting");
       bot.handleGroupsUpdate([{id:"fixture@g.us",announce:false}],bot.activeConnectionId);
       await bot.activeSendCycle;await new Promise(resolve=>setImmediate(resolve));
       assert.deepEqual(sent,["Cliente M-22"]);assert.equal(bot.getRoutes()[0].confirmedCount,1);

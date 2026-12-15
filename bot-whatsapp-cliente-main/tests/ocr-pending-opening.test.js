@@ -122,10 +122,126 @@ test("abertura durante leitura de imagem espera a fila e envia as rotas ja reuni
 
 test("mensagem de abertura retoma a imagem confirmada sem esperar outro fechamento", async t => {
   const { bot, sends } = createPendingBot(t, "automatic");
+  bot.refreshGroupMetadata = async () => ({ announce: false });
   await bot.handleMessages([{ key: { remoteJid: "grupo@g.us", id: "aviso" }, message: { conversation: "Grupo aberto, podem mandar" } }], 5);
+  await tick();
   assert.equal(sends.length, 1);
   assert.equal(sends[0].timeline.openingSignal, "opening_message");
   assert.equal(bot.ocrRouteSelection.dispatchState, "sending");
+});
+
+test("fechamento e abertura no mesmo lote usam a permissão final do grupo alvo", async t => {
+  const { bot, sends } = createPendingBot(t, "automatic");
+  const id = "grupo@g.us";
+  bot.groupMetadataCache.set(id, { announce: true, subject: "Rotas" });
+  bot.handleGroupsUpdate([{ id, announce: true }, { id, announce: false }, { id, subject: "Novo" },
+    { id: "outro@g.us", announce: true }], 5);
+  assert.equal(bot.groupState, "open");
+  assert.equal(bot.groupMetadataCache.get(id).announce, false);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].timeline.openingSignal, "group_update");
+});
+
+test("lote que termina fechado preserva a rota até a abertura seguinte", async t => {
+  const { bot, sends } = createPendingBot(t, "automatic");
+  const id = "grupo@g.us";
+  bot.groupMetadataCache.set(id, { announce: false });
+  bot.handleGroupsUpdate([{ id, announce: false }, { id, announce: true }], 5);
+  assert.equal(bot.groupMetadataCache.get(id).announce, true);
+  assert.equal(bot.groupState, "closed");
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+  assert.equal(sends.length, 0);
+  bot.handleGroupsUpdate([{ id, announce: false }], 5);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0].messages, ["Cliente J-29"]);
+});
+
+test("confirmação manual da foto também aguarda se o grupo fechou durante a escolha", async t => {
+  const { bot, sends, option } = createPendingBot(t);
+  bot.groupState = "open";
+  bot.ocrRouteSelection.status = "ready";
+  bot.refreshGroupMetadata = async () => ({ announce: true });
+  await bot.confirmOcrRouteSelection([option.id]);
+  assert.equal(sends.length, 0);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+  bot.handleGroupsUpdate([{ id: "grupo@g.us", announce: false }], 5);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].trigger, "manual");
+  assert.deepEqual(sends[0].messages, ["Cliente J-29"]);
+});
+
+test("fim da análise confere se o grupo ainda está aberto quando o fechamento se perdeu", async t => {
+  const { bot, sends } = createPendingBot(t, "automatic");
+  bot.groupState = "open";
+  bot.refreshGroupMetadata = async () => ({ announce: true });
+  bot.finishRouteImageBatch([]);
+  await tick();
+  assert.equal(bot.groupState, "closed");
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+  assert.equal(sends.length, 0);
+  bot.handleGroupsUpdate([{ id: "grupo@g.us", announce: false }], 5);
+  assert.equal(sends.length, 1);
+});
+
+test("evento oficial durante a análise prevalece sobre legenda e dispensa consulta extra", async t => {
+  const { bot, sends } = createPendingBot(t, "automatic");
+  let checks = 0;
+  bot.refreshGroupMetadata = async () => { checks++; return { announce: true }; };
+  bot.routeImageBatchProcessing = true;
+  await bot.handleMessages([{ key: { remoteJid: "grupo@g.us" }, message: { conversation: "Ainda não abriu" } }], 5);
+  assert.equal(bot.groupState, "closed");
+  assert.equal(bot.pendingOcrOpeningContext.openingSignal, "opening_message");
+  const opened = Date.now();
+  bot.handleGroupsUpdate([{ id: "grupo@g.us", announce: false }], 5, opened);
+  assert.equal(sends.length, 0);
+  bot.finishRouteImageBatch([]);
+  await tick();
+  assert.equal(checks, 0);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].timeline.openingSignal, "group_update");
+  assert.equal(Date.parse(sends[0].timeline.eventDetectedAt), opened);
+});
+
+test("aviso de sistema sem groups.update verifica o estado e ignora avisos antigos ou de outro grupo", async t => {
+  const { bot, sends } = createPendingBot(t, "automatic");
+  bot.armedAt = Date.now();
+  let checks = 0;
+  bot.refreshGroupMetadata = async () => { checks++; return { announce: false }; };
+  const notice = { key: { remoteJid: "grupo@g.us", id: "aviso" }, messageStubType: 26, messageStubParameters: ["off"] };
+  await bot.handleMessages([{ ...notice, messageTimestamp: Math.floor(bot.armedAt / 1000) - 10 },
+    { ...notice, key: { remoteJid: "outro@g.us" } }, notice, { ...notice, messageStubParameters: ["on"] }], 5);
+  assert.equal(checks, 0);
+  await bot.handleMessages([notice], 5);
+  await tick();
+  assert.equal(checks, 1);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].timeline.openingSignal, "metadata_check");
+  assert.equal(bot.pendingMediaIds.size, 0);
+});
+
+test("aviso sem confirmação de permissão não libera a rota mesmo com memória antiga de aberto", async t => {
+  const { bot, sends } = createPendingBot(t, "automatic");
+  bot.groupState = "open";
+  bot.refreshGroupMetadata = async () => { throw new Error("timeout"); };
+  await bot.handleMessages([{ key: { remoteJid: "grupo@g.us" }, message: { conversation: "liberado" } }], 5);
+  await tick();
+  assert.equal(sends.length, 0);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+  bot.handleGroupsUpdate([{ id: "grupo@g.us", announce: false }], 5);
+  assert.equal(sends.length, 1);
+});
+
+test("fechamento oficial vence consulta de abertura que terminou atrasada", async t => {
+  const { bot, sends } = createPendingBot(t, "automatic");
+  const metadata = deferred();
+  bot.refreshGroupMetadata = () => metadata.promise;
+  await bot.handleMessages([{ key: { remoteJid: "grupo@g.us" }, message: { conversation: "liberado" } }], 5);
+  bot.handleGroupsUpdate([{ id: "grupo@g.us", announce: true }], 5);
+  metadata.resolve({ announce: false });
+  await tick();
+  assert.equal(bot.groupState, "closed");
+  assert.equal(sends.length, 0);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
 });
 
 test("reconexão com grupo aberto também atualiza o resultado da imagem", async t => {

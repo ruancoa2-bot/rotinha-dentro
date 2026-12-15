@@ -66,6 +66,33 @@ function fixture(t, count = 1) {
   }};
 }
 
+test("imagem pronta com grupo fechado só vai ao WhatsApp na abertura e só mostra entrega com recibo", async t => {
+  const { bot, sock } = fixture(t);
+  bot.groupState = "closed";
+  sock.groupMetadata = async () => ({ id: group, announce: true });
+  assert.equal(await bot.dispatchPreparedOcrIfGroupOpen("automatic"), false);
+  await bot.handleMessages([{ key: { remoteJid: group, id: "aviso" },
+    message: { documentMessage: { mimetype: "application/pdf", caption: "Ainda não abriu" } } }], bot.activeConnectionId);
+  await tick();
+  assert.equal(bot.groupState, "closed");
+  assert.equal(bot.monitoringEnabled, true);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+  assert.equal(sock.calls.length, 0);
+  assert.equal(bot.getRoutes().length, 0);
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  await tick();
+  assert.equal(sock.calls.length, 1);
+  const id = sock.calls[0].messageId;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sending");
+  sock.ack(id);
+  await bot.activeSendCycle;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "accepted");
+  sock.receipt(id);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  assert.equal(sock.calls.length, 1);
+});
+
 test("relay resolvido e eco local não confirmam envio. Só um recibo do grupo confirma entrega", async t => {
   const { bot, sock, start } = fixture(t);
   const id = await start();
@@ -177,6 +204,33 @@ test("sem ACK não repete nem confirma. Recibo tardio atualiza a tentativa certa
   assert.equal(bot.dispatchQueueStore.all()[0].confirmedCount, 1);
   assert.equal(bot.ocrRouteSelection.analysisId, "new");
   assert.equal(bot.ocrRouteSelection.status, "analyzing");
+  assert.equal(sock.calls.length, 1);
+});
+
+test("fechamento durante a espera de prioridade mantém a foto pronta e a próxima abertura envia uma vez", async t => {
+  const { bot, sock } = fixture(t);
+  bot.scheduleClosingWarmup = () => {};
+  let release;
+  const firstWait = new Promise(resolve => { release = resolve; });
+  let requests = 0;
+  bot.dispatchGateRequester = async () => {
+    if (++requests === 1) await firstWait;
+    return { token: "test", waitedMs: 0 };
+  };
+  await bot.dispatchPreparedOcrIfGroupOpen("automatic");
+  const firstCycle = bot.activeSendCycle;
+  assert.equal(sock.calls.length, 0);
+  bot.handleGroupsUpdate([{ id: group, announce: true }], bot.activeConnectionId);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  await tick();
+  assert.equal(sock.calls.length, 1);
+  release();
+  await firstCycle;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sending");
+  sock.receipt(sock.calls[0].messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
   assert.equal(sock.calls.length, 1);
 });
 

@@ -1723,7 +1723,7 @@ export class BotService extends EventEmitter {
         this.logger.warning("A conta conectada não está no grupo alvo. Verifique a participação antes de enviar.");
       }
 
-      this.groupState = metadata.announce === true ? "closed" : "open";
+      this.groupState = metadata.announce === true ? "closed" : metadata.announce === false ? "open" : "unknown";
     }
 
     this.logger.success(`Aquecimento concluído para ${label}: ${metadata.subject || jid}`);
@@ -2443,7 +2443,8 @@ export class BotService extends EventEmitter {
       if (socket !== this.sock || revision !== this.groupStateRevision || cycleId !== this.sendCycleId
         || this.getActiveMonitoringGroup().jid !== activeGroup.jid) return;
 
-      const isGroupClosed = metadata.announce === true;
+      if (typeof metadata.announce !== "boolean") return;
+      const isGroupClosed = metadata.announce;
       this.groupState = isGroupClosed ? "closed" : "open";
       
       if (isGroupClosed) {
@@ -2541,55 +2542,69 @@ export class BotService extends EventEmitter {
     };
     if (!activeGroup.jid) return;
 
+    // WhatsApp can batch several transitions. Record a close for the manual
+    // cycle, but only the final permission for this group can release a send.
+    let closed: boolean | undefined;
+    let sawClose = false;
     for (const update of updates) {
-      if (!update?.id || update.id !== activeGroup.jid) continue;
-
-      if (update.announce === true) {
-        this.groupStateRevision++;
-        this.pendingOcrOpeningContext = undefined;
-        this.groupState = "closed";
-        this.grupoJaFechouDepoisDoInicio = true;
-        this.sendCycleId += 1;
-        // Cancel unstarted jobs but don't reopen the lane while an earlier
-        // message may still receive its ACK.
-        if (!this.hasUnresolvedRelay(this.activeSendCycleId)) {
-          this.activeSendCycle = undefined;
-          this.criticalDispatchInProgress = false;
+      if (update?.id !== activeGroup.jid || typeof update.announce !== "boolean") continue;
+      closed = update.announce;
+      if (closed) sawClose = true;
+    }
+    if (closed === undefined) return;
+    this.groupStateRevision++;
+    const cached = this.groupMetadataCache.get(activeGroup.jid);
+    if (cached) this.groupMetadataCache.set(activeGroup.jid, { ...cached, announce: closed });
+    this.groupState = closed ? "closed" : "open";
+    if (sawClose) {
+      this.pendingOcrOpeningContext = undefined;
+      this.grupoJaFechouDepoisDoInicio = true;
+      this.sendCycleId += 1;
+      // Cancel unstarted jobs but don't reopen the lane while an earlier
+      // message may still receive its ACK.
+      if (!this.hasUnresolvedRelay(this.activeSendCycleId)) {
+        if (this.activeSendCycle && this.activeSignalProfileTimeline && !this.activeSignalProfileTimeline.firstRelayCalledAt
+          && this.preparedTargetDispatchMode === "ocr" && this.pendingOcrMessages.length && this.ocrRouteSelection.dispatchState === "sending") {
+          this.ocrRouteSelection = {
+            ...this.ocrRouteSelection,
+            dispatchState: "waiting",
+            message: "O grupo fechou antes do envio. Rotas guardadas para a próxima abertura."
+          };
+          this.logger.info("[IA] O grupo fechou antes da primeira tentativa. Rotas mantidas em espera.");
+          this.emitSnapshot();
         }
+        this.activeSendCycle = undefined;
+        this.activeSendCycleId = undefined;
+        this.activeSendTrigger = undefined;
+        this.criticalDispatchInProgress = false;
+      }
+      if (closed) {
         this.logger.info(`🔒 ${activeGroup.label} FECHADO. Bot armado para próxima abertura.`);
         this.prepareSendPlan();
         this.scheduleClosingWarmup();
         this.logger.info("Plano de disparo preparado em memória para a próxima abertura.");
         return;
       }
-
-      if (update.announce === false) {
-        this.groupStateRevision++;
-        this.lastOpeningSignalAt = eventReceivedAt;
-        this.groupState = "open";
-        if (this.deferOcrOpeningUntilImageQueueSettles("group_update", eventReceivedAt)) return;
-        if (this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr" && this.pendingOcrMessages.length) {
-          this.dispatchPendingOcrOnOpening("group_update", eventReceivedAt);
-          return;
-        }
-        if (!this.grupoJaFechouDepoisDoInicio) {
-          this.logger.info(`⚠️ ${activeGroup.label} já estava aberto desde o início. Aguardando próximo ciclo de fechamento e reabertura...`);
-          return;
-        }
-
-        if (this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr" && !this.pendingOcrMessages.length) {
-          this.grupoJaFechouDepoisDoInicio = false;
-          this.logger.info("Grupo abriu, mas o bot imagem ainda não tem rota segura lida da foto. Nenhuma mensagem enviada.");
-          return;
-        }
-
-        const cycleId = ++this.sendCycleId;
-        this.grupoJaFechouDepoisDoInicio = false;
-        this.enviarMensagensRapidas(cycleId, this.monitoringMode === "test" ? "warmup" : "automatic", eventReceivedAt, "group_update");
-        this.logger.info(`⚡ ${activeGroup.label} ABRIU! Disparo acionado.`);
-        return;
-      }
     }
+
+    this.lastOpeningSignalAt = eventReceivedAt;
+    if (this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr") {
+      if (this.pendingOcrMessages.length || this.hasQueuedRouteImageWork()) {
+        this.dispatchPendingOcrOnOpening("group_update", eventReceivedAt);
+      } else {
+        this.grupoJaFechouDepoisDoInicio = false;
+        this.logger.info("Grupo abriu, mas o bot imagem ainda não tem rota segura lida da foto. Nenhuma mensagem enviada.");
+      }
+      return;
+    }
+    if (!this.grupoJaFechouDepoisDoInicio) {
+      this.logger.info(`⚠️ ${activeGroup.label} já estava aberto desde o início. Aguardando próximo ciclo de fechamento e reabertura...`);
+      return;
+    }
+    const cycleId = ++this.sendCycleId;
+    this.grupoJaFechouDepoisDoInicio = false;
+    this.enviarMensagensRapidas(cycleId, this.monitoringMode === "test" ? "warmup" : "automatic", eventReceivedAt, "group_update");
+    this.logger.info(`⚡ ${activeGroup.label} ABRIU! Disparo acionado.`);
   }
 
   private handleGroupParticipantsUpdate(update: any, connectionId: number) {
@@ -2641,8 +2656,16 @@ export class BotService extends EventEmitter {
     const isOld = (msg: any) => imageMode && this.armedAt && msg?.messageTimestamp
       && this.getMessageTimestampMs(msg) < Math.floor(this.armedAt / 1000) * 1000;
     if (imageMode) {
+      let openingNotice = false;
       for (const msg of messages || []) {
         if (msg?.key?.remoteJid !== activeGroup.jid || isOld(msg)) continue;
+        // A system notice can arrive without groups.update. Treat it only
+        // as a hint and check the current permission after queuing all photos.
+        if (msg.messageStubType === (proto?.WebMessageInfo?.StubType?.GROUP_CHANGE_ANNOUNCE ?? 26)) {
+          const permission = msg.messageStubParameters?.[0];
+          openingNotice = permission === "off" || permission === "false";
+          continue;
+        }
         if (!msg.message && msg.key.id) {
           this.pendingMediaIds.add(msg.key.id);
           if (this.pendingMediaIds.size > 100) this.pendingMediaIds.delete(this.pendingMediaIds.values().next().value!);
@@ -2650,6 +2673,11 @@ export class BotService extends EventEmitter {
         }
         const content = unwrapWhatsAppMessageContent(msg.message);
         if (isWhatsAppImageContent(content)) this.scheduleRouteImageProcessing({ ...msg, message: content }, activeGroup.jid);
+      }
+      if (openingNotice && this.groupState !== "open") {
+        this.dispatchPendingOcrOnOpening("metadata_check", eventReceivedAt);
+        this.scheduleReactionProcessing(messages);
+        return;
       }
     }
     for (const msg of messages || []) {
@@ -2673,29 +2701,19 @@ export class BotService extends EventEmitter {
       const detectouAbertura = OPENING_TRIGGER_WORDS.some((palavra) => textoNormalizado.includes(palavra));
 
       if (detectouAbertura) {
-        this.groupStateRevision++;
-        this.lastOpeningSignalAt = eventReceivedAt;
-        this.groupState = "open";
-        if (this.deferOcrOpeningUntilImageQueueSettles("opening_message", eventReceivedAt)) {
-          this.scheduleReactionProcessing(messages);
-          return;
-        }
-        if (this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr" && this.pendingOcrMessages.length) {
+        if (imageMode) {
+          // A caption such as "ainda não abriu" cannot grant permission.
           this.dispatchPendingOcrOnOpening("opening_message", eventReceivedAt);
           this.scheduleReactionProcessing(messages);
           return;
         }
+        this.groupStateRevision++;
+        this.lastOpeningSignalAt = eventReceivedAt;
+        this.groupState = "open";
         if (!this.grupoJaFechouDepoisDoInicio) {
           this.logger.info(
             "Palavra de abertura detectada, mas o grupo ainda não fechou após o bot iniciar. Nenhuma mensagem enviada."
           );
-          this.scheduleReactionProcessing(messages);
-          return;
-        }
-
-        if (this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr" && !this.pendingOcrMessages.length) {
-          this.grupoJaFechouDepoisDoInicio = false;
-          this.logger.info("Palavra de abertura detectada, mas o bot imagem ainda não tem rota segura lida da foto. Nenhuma mensagem enviada.");
           this.scheduleReactionProcessing(messages);
           return;
         }
@@ -2836,8 +2854,12 @@ export class BotService extends EventEmitter {
 
   private deferOcrOpeningUntilImageQueueSettles(openingSignal: OpeningSignal, eventDetectedAt: number) {
     if (!this.monitoringEnabled || this.monitoringMode !== "target" || this.preparedTargetDispatchMode !== "ocr" || !this.hasQueuedRouteImageWork()) return false;
-    if (!this.pendingOcrOpeningContext) this.pendingOcrOpeningContext = { openingSignal, eventDetectedAt };
-    this.logger.info("[IA] Abertura detectada enquanto as imagens estavam sendo analisadas. Vou esperar a fila terminar para escolher entre todas as rotas encontradas.");
+    if (!this.pendingOcrOpeningContext || (openingSignal === "group_update" && this.pendingOcrOpeningContext.openingSignal !== "group_update")) {
+      this.pendingOcrOpeningContext = { openingSignal, eventDetectedAt };
+      this.logger.info(openingSignal === "group_update"
+        ? "[IA] Grupo abriu durante a análise. Vou concluir as fotos em fila para escolher as melhores rotas."
+        : "[IA] Aviso de abertura recebido durante a análise. Vou conferir a permissão do grupo ao concluir as fotos.");
+    }
     return true;
   }
 
@@ -2852,8 +2874,9 @@ export class BotService extends EventEmitter {
     }
     const context = this.pendingOcrOpeningContext;
     this.pendingOcrOpeningContext = undefined;
-    // Check metadata once on drain in case WhatsApp missed the opening event.
-    void this.dispatchPreparedOcrIfGroupOpen(this.pendingOcrDispatchTrigger, context || {})
+    // Without an opening during this batch, a cached open state may predate
+    // a missed close. Never delay the official opening behind this check.
+    void this.dispatchPreparedOcrIfGroupOpen(this.pendingOcrDispatchTrigger, context || { refreshState: true })
       .catch((error) => this.logger.warning(`[IA] Não consegui iniciar as rotas reunidas das imagens: ${this.getErrorMessage(error)}`));
     return true;
   }
@@ -3351,7 +3374,8 @@ export class BotService extends EventEmitter {
       preparedMessages: selected.map((option) => `${this.configStore.load().nomeEnvio} ${option.gaiola}`.trim())
     };
     this.applyOcrRouteSelection(selected, "manual");
-    await this.dispatchPreparedOcrIfGroupOpen("manual");
+    // The group may have closed while the customer was reviewing the photo.
+    await this.dispatchPreparedOcrIfGroupOpen("manual", { refreshState: true });
     this.emitSnapshot();
   }
 
@@ -3421,8 +3445,9 @@ export class BotService extends EventEmitter {
       return false;
     }
 
-    let isOpen = this.groupState === "open";
-    if (!isOpen || context.refreshState) {
+    const needsConfirmation = context.openingSignal === "opening_message" || context.openingSignal === "metadata_check" || context.refreshState;
+    let isOpen = this.groupState === "open" && !needsConfirmation;
+    if (!isOpen) {
       try {
         const revision = this.groupStateRevision;
         const metadata = await this.refreshGroupMetadata(activeGroup.jid);
@@ -3438,7 +3463,7 @@ export class BotService extends EventEmitter {
           isOpen = false;
         }
       } catch (error) {
-        this.logger.warning(`[ROMANEIO] Não consegui atualizar o estado do grupo após a imagem: ${this.getErrorMessage(error)}. Usando estado em memória.`);
+        this.logger.warning(`[ROMANEIO] Não consegui confirmar a abertura do grupo: ${this.getErrorMessage(error)}. Rota guardada para a próxima confirmação.`);
       }
     }
 
@@ -3446,6 +3471,10 @@ export class BotService extends EventEmitter {
     if (this.ocrRouteSelection.dispatchState === "sending" && this.activeSendCycle) return false;
 
     if (!isOpen) {
+      if (this.groupState === "open") this.groupState = "unknown";
+      if (context.openingSignal === "opening_message") {
+        this.logger.info("[IA] O aviso não confirmou a abertura do grupo. Rotas guardadas até o WhatsApp liberar o envio.");
+      }
       if (this.pendingOcrReconnectDispatch) {
         this.pendingOcrReconnectDispatch = undefined;
         this.logger.info("[ROMANEIO] WhatsApp reconectou com o grupo fechado. A rota continua pronta para a próxima abertura.");
@@ -3487,6 +3516,7 @@ export class BotService extends EventEmitter {
     this.logger.info(`[IA] Envio da rota preparada iniciado: ${this.openingSignalLabel(context.openingSignal || "image_ready")}.`);
     this.emitSnapshot();
     void dispatchCycle?.then(() => {
+      if (cycleId !== this.sendCycleId) return;
       if (dispatchedAnalysisId && this.ocrRouteSelection.analysisId !== dispatchedAnalysisId) return;
       if (this.pendingOcrReconnectDispatch?.analysisId === dispatchedAnalysisId && this.pendingOcrReconnectDispatch) return;
       if (this.ocrRouteSelection.dispatchState !== "sending") return;
@@ -3497,6 +3527,7 @@ export class BotService extends EventEmitter {
       this.showOcrDispatchResult(route?.confirmedCount || 0, route?.totalCount || dispatchedMessages.length, route?.dispatchTimeline);
       this.emitSnapshot();
     }).catch((error) => {
+      if (cycleId !== this.sendCycleId) return;
       if (dispatchedAnalysisId && this.ocrRouteSelection.analysisId !== dispatchedAnalysisId) return;
       if (this.pendingOcrReconnectDispatch?.analysisId === dispatchedAnalysisId && this.pendingOcrReconnectDispatch) return;
       this.ocrRouteSelection = {
@@ -4249,6 +4280,7 @@ export class BotService extends EventEmitter {
     const timedAnalysis = this.ocrRouteSelection.timing;
     if (this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr" && timedAnalysisId && timedAnalysis) {
       void trackedSendCycle.finally(() => {
+        if (cycleId !== this.sendCycleId && !timeline.firstRelayCalledAt) return;
         if (this.ocrRouteSelection.analysisId !== timedAnalysisId) return;
         const finishedAt = Date.now();
         const startedAt = Date.parse(timedAnalysis.startedAt) || sendStartedAt;
@@ -4360,7 +4392,9 @@ export class BotService extends EventEmitter {
     if (sentMessageIds?.length) patch.sentMessageIds = sentMessageIds;
     if (dispatchTimeline) patch.dispatchTimeline = dispatchTimeline;
     this.routeStore.update(routeId, patch);
-    if (finalizeQueue && previousRoute?.ocr?.analysisId && previousRoute.ocr.analysisId === this.ocrRouteSelection.analysisId
+    // A cancelled priority wait must not overwrite a newer opening of the same photo.
+    const supersededBeforeRelay = cycleId !== this.sendCycleId && !dispatchTimeline?.firstRelayCalledAt && !confirmedCount;
+    if (finalizeQueue && !supersededBeforeRelay && previousRoute?.ocr?.analysisId && previousRoute.ocr.analysisId === this.ocrRouteSelection.analysisId
       && this.pendingOcrReconnectDispatch?.analysisId !== previousRoute.ocr.analysisId) {
       this.showOcrDispatchResult(confirmedCount, totalCount, dispatchTimeline);
     }
