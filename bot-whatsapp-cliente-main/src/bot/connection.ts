@@ -168,6 +168,17 @@ const SOCKET_QUERY_TIMEOUT_MS = 15000;
 export const QR_CODE_LIFETIME_MS = 60_000;
 const ROMANEIO_CANDIDATE_LIMIT = 20;
 const TARGET_ACK_TIMEOUT_MS = 1200;
+const REJECTION_420_WAIT_MS = 1000;
+
+// Shared by the lanes of one dispatch only. A refusal must not unleash a
+// second burst while the group permission is being checked.
+type TargetRecovery = {
+  socket: any;
+  connectionId: number;
+  armed: boolean;
+  check?: Promise<void>;
+  blocked?: string;
+};
 // A primeira rota ganha acesso exclusivo ao socket; a segunda sai logo depois.
 const TARGET_PARALLEL_STAGGER_MS = 4;
 const MANUAL_ROUTE_SELECTION_STAGGER_MS = 0;
@@ -1081,6 +1092,10 @@ export class BotService extends EventEmitter {
   }
 
   async manualDispatch(): Promise<boolean> {
+    if (this.activeSendCycle) {
+      this.logger.warning("Já existe um envio aguardando confirmação. Aguarde o resultado antes de disparar novamente.");
+      return false;
+    }
     if (this.status !== "connected" || !this.sock) {
       this.logger.warning("Conecte o WhatsApp antes de disparar manualmente.");
       this.emitSnapshot();
@@ -1128,6 +1143,8 @@ export class BotService extends EventEmitter {
       this.groupState = metadata?.announce === false ? "open" : "closed";
     } catch (error) {
       this.logger.warning(`Não consegui confirmar o estado do grupo: ${this.getErrorMessage(error)}`);
+      this.emitSnapshot();
+      return false;
     }
 
     if (!isCurrent()) return false;
@@ -2570,6 +2587,26 @@ export class BotService extends EventEmitter {
     }, backoffMs);
   }
 
+  private releaseUnsentCycleOnClose() {
+    if (this.hasUnresolvedRelay(this.activeSendCycleId)) return;
+    if (this.activeSendCycle && this.activeSignalProfileTimeline
+      && !this.activeSignalProfileTimeline.acceptedMessages?.length && !this.activeSignalProfileTimeline.unconfirmedMessages?.length
+      && this.preparedTargetDispatchMode === "ocr" && this.pendingOcrMessages.length && this.ocrRouteSelection.dispatchState === "sending") {
+      this.ocrRouteSelection = {
+        ...this.ocrRouteSelection,
+        dispatchState: "waiting",
+        message: "O grupo fechou antes do envio. Rotas guardadas para a próxima abertura."
+      };
+      this.rememberCurrentOcrAnalysis();
+      this.logger.info("[IA] O grupo fechou sem aceitar o envio. Rotas mantidas em espera.");
+      this.emitSnapshot();
+    }
+    this.activeSendCycle = undefined;
+    this.activeSendCycleId = undefined;
+    this.activeSendTrigger = undefined;
+    this.criticalDispatchInProgress = false;
+  }
+
   private handleGroupsUpdate(updates: any[], connectionId: number, eventReceivedAt = Date.now()) {
     if (connectionId !== this.activeConnectionId) return;
     if (!this.monitoringEnabled) return;
@@ -2600,22 +2637,7 @@ export class BotService extends EventEmitter {
       this.sendCycleId += 1;
       // Cancel unstarted jobs but don't reopen the lane while an earlier
       // message may still receive its ACK.
-      if (!this.hasUnresolvedRelay(this.activeSendCycleId)) {
-        if (this.activeSendCycle && this.activeSignalProfileTimeline && !this.activeSignalProfileTimeline.firstRelayCalledAt
-          && this.preparedTargetDispatchMode === "ocr" && this.pendingOcrMessages.length && this.ocrRouteSelection.dispatchState === "sending") {
-          this.ocrRouteSelection = {
-            ...this.ocrRouteSelection,
-            dispatchState: "waiting",
-            message: "O grupo fechou antes do envio. Rotas guardadas para a próxima abertura."
-          };
-          this.logger.info("[IA] O grupo fechou antes da primeira tentativa. Rotas mantidas em espera.");
-          this.emitSnapshot();
-        }
-        this.activeSendCycle = undefined;
-        this.activeSendCycleId = undefined;
-        this.activeSendTrigger = undefined;
-        this.criticalDispatchInProgress = false;
-      }
+      this.releaseUnsentCycleOnClose();
       if (closed) {
         this.logger.info(`🔒 ${activeGroup.label} FECHADO. Bot armado para próxima abertura.`);
         this.prepareSendPlan();
@@ -2626,6 +2648,9 @@ export class BotService extends EventEmitter {
     }
 
     this.lastOpeningSignalAt = eventReceivedAt;
+    // Keep the close latch until an outstanding relay is resolved. A late
+    // rejection can then use the new opening, but a receipt must win.
+    if (this.activeSendCycle && this.hasUnresolvedRelay(this.activeSendCycleId)) return;
     if (this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr") {
       if (this.pendingOcrMessages.length || this.hasQueuedRouteImageWork()) {
         this.dispatchPendingOcrOnOpening("group_update", eventReceivedAt);
@@ -2692,7 +2717,7 @@ export class BotService extends EventEmitter {
     // Register every image before acting on an opening caption or notice.
     // Otherwise an early return on the first message drops the rest of an album.
     const imageMode = this.monitoringMode === "target" && this.preparedTargetDispatchMode === "ocr";
-    const isOld = (msg: any) => imageMode && this.armedAt && msg?.messageTimestamp
+    const isOld = (msg: any) => this.armedAt && msg?.messageTimestamp
       && this.getMessageTimestampMs(msg) < Math.floor(this.armedAt / 1000) * 1000;
     if (imageMode) {
       let openingNotice = false;
@@ -2740,28 +2765,45 @@ export class BotService extends EventEmitter {
       const detectouAbertura = OPENING_TRIGGER_WORDS.some((palavra) => textoNormalizado.includes(palavra));
 
       if (detectouAbertura) {
+        this.scheduleReactionProcessing(messages);
         if (imageMode) {
           // A caption such as "ainda não abriu" cannot grant permission.
           this.dispatchPendingOcrOnOpening("opening_message", eventReceivedAt);
-          this.scheduleReactionProcessing(messages);
           return;
         }
-        this.groupStateRevision++;
-        this.lastOpeningSignalAt = eventReceivedAt;
-        this.groupState = "open";
         if (this.sock?.ws?.isOpen === false || !this.grupoJaFechouDepoisDoInicio) {
           this.logger.info(
             "Palavra de abertura detectada, mas o grupo ainda não fechou após o bot iniciar. Nenhuma mensagem enviada."
           );
-          this.scheduleReactionProcessing(messages);
           return;
         }
 
+        // Text can be a false positive ("ainda não abriu"). Only this fallback
+        // waits on metadata. An official opening always takes the fast path.
+        if (this.monitoringMode === "target") {
+          const cycle = this.sendCycleId, revision = this.groupStateRevision, socket = this.sock;
+          if (this.activeSendCycle || !socket) return;
+          try {
+            const metadata = await this.refreshGroupMetadata(activeGroup.jid);
+            if (connectionId !== this.activeConnectionId || socket !== this.sock || socket.ws?.isOpen === false
+              || cycle !== this.sendCycleId || revision !== this.groupStateRevision || !this.monitoringEnabled
+              || !this.grupoJaFechouDepoisDoInicio || this.activeSendCycle || this.preparedTargetJid !== activeGroup.jid) return;
+            if (metadata?.id !== activeGroup.jid || metadata.announce !== false) {
+              this.logger.info("O aviso por texto não confirmou a abertura. Códigos guardados.");
+              return;
+            }
+          } catch {
+            this.logger.warning("Não consegui confirmar a abertura pelo aviso. Aguardando o evento do grupo.");
+            return;
+          }
+        }
+        this.groupStateRevision++;
+        this.lastOpeningSignalAt = eventReceivedAt;
+        this.groupState = "open";
         const cycleId = ++this.sendCycleId;
         this.grupoJaFechouDepoisDoInicio = false;
         this.enviarMensagensRapidas(cycleId, this.monitoringMode === "test" ? "warmup" : "automatic", eventReceivedAt, "opening_message");
-        this.logger.info("Palavra de abertura detectada. Rajada instantânea acionada.");
-        this.scheduleReactionProcessing(messages);
+        this.logger.info("Abertura confirmada após aviso por texto. Disparo acionado.");
         return;
       }
 
@@ -4414,6 +4456,8 @@ export class BotService extends EventEmitter {
       ? `O WhatsApp aceitou ${confirmed}/${total}. Entrega no grupo confirmada para ${delivered}/${total}. Confira o grupo antes de reenviar.`
       : dispatchState === "partial"
       ? `O WhatsApp confirmou apenas ${confirmed}/${total}. Recibos de entrega no grupo · ${delivered}/${total}. Confira o grupo antes de reenviar.`
+      : !timeline?.unconfirmedMessages?.length && timeline?.events?.some(event => event.label === "Recusa 420")
+      ? "O WhatsApp recusou a mensagem (420). Nenhum envio confirmado. Confira a Timeline e o grupo antes de rearmar."
       : "Nenhum envio confirmado pelo WhatsApp. Consulte a Timeline e confira o grupo antes de tentar novamente.";
     this.ocrRouteSelection = { ...this.ocrRouteSelection, dispatchState, deliveryCount: delivered, dispatchCompletedAt: new Date().toISOString(), message };
     this.rememberCurrentOcrAnalysis();
@@ -4428,12 +4472,13 @@ export class BotService extends EventEmitter {
       status: finalizeQueue ? this.groupDispatchStatus(confirmedCount, totalCount, dispatchTimeline) : "sending"
     };
     const sentMessageIds = this.routeMessageIdsByCycle.get(cycleId);
-    if (sentMessageIds?.length) patch.sentMessageIds = sentMessageIds;
+    if (sentMessageIds) patch.sentMessageIds = sentMessageIds;
     if (dispatchTimeline) patch.dispatchTimeline = dispatchTimeline;
     this.routeStore.update(routeId, patch);
-    // A cancelled priority wait must not overwrite a newer opening of the same photo.
-    const supersededBeforeRelay = cycleId !== this.sendCycleId && !dispatchTimeline?.firstRelayCalledAt && !confirmedCount;
-    if (finalizeQueue && !supersededBeforeRelay && previousRoute?.ocr?.analysisId && previousRoute.ocr.analysisId === this.ocrRouteSelection.analysisId
+    // A cancelled priority wait or a rejected relay must not overwrite a newer opening.
+    const superseded = cycleId !== this.sendCycleId && this.activeSendCycleId !== cycleId && !confirmedCount && !dispatchTimeline?.unconfirmedMessages?.length
+      && !this.hasUnresolvedRelay(cycleId);
+    if (finalizeQueue && !superseded && previousRoute?.ocr?.analysisId && previousRoute.ocr.analysisId === this.ocrRouteSelection.analysisId
       && this.pendingOcrReconnectDispatch?.analysisId !== previousRoute.ocr.analysisId) {
       this.showOcrDispatchResult(confirmedCount, totalCount, dispatchTimeline);
     }
@@ -4621,6 +4666,7 @@ export class BotService extends EventEmitter {
       }
 
       const speculativeSecondLane = mensagens.length > 1 && this.shouldUseSpeculativeSecondLane(trigger);
+      const recovery: TargetRecovery = { socket: sock, connectionId: this.activeConnectionId, armed: this.monitoringEnabled };
       timeline.secondLaneMode = speculativeSecondLane ? "speculative" : "ack-gated";
       let releaseFirstMessageLane = () => undefined;
       const firstMessageLane = new Promise<void>((resolve) => {
@@ -4646,6 +4692,8 @@ export class BotService extends EventEmitter {
               : 0;
           const staggerMs = index === 0 ? 0 : baseStaggerMs * index + adaptiveStaggerMs;
           if (staggerMs > 0) await this.delay(staggerMs);
+          if (recovery.check) await recovery.check;
+          if (recovery.blocked) throw new Error(recovery.blocked);
           if (cycleId !== this.sendCycleId || this.stopping || this.sock !== sock || (trigger === "automatic" && !this.monitoringEnabled)) {
             throw new Error("Ciclo cancelado antes do relay.");
           }
@@ -4668,8 +4716,13 @@ export class BotService extends EventEmitter {
               (timeline.unconfirmedMessages ??= []).push(messageNumber);
               throw error;
             }
-            this.outboundRaceTracking.delete(String(fullMessage?.key?.id || ""));
-            return this.retryTargetMessageAfterFailure(jid, mensagens[index], messageNumber, cycleId, error, timeline);
+            const failedId = String(fullMessage?.key?.id || "");
+            this.outboundRaceTracking.delete(failedId);
+            if (error instanceof RejectedSend) {
+              const ids = this.routeMessageIdsByCycle.get(cycleId);
+              if (ids?.includes(failedId)) this.routeMessageIdsByCycle.set(cycleId, ids.filter(id => id !== failedId));
+            }
+            return this.retryTargetMessageAfterFailure(jid, mensagens[index], messageNumber, cycleId, error, timeline, recovery);
           })
           .then((messageId) => {
             if (index === 0 && dispatchGateToken) {
@@ -4746,7 +4799,7 @@ export class BotService extends EventEmitter {
       this.updateRouteDispatch(cycleId, quickConfirmed, mensagens.length, timeline);
       this.emitSnapshot();
       this.addStatusEvent("dispatch", `${triggerLabelForEvent(trigger)} chamado: ${quickConfirmed}/${mensagens.length} ACK rápido, ${pendingAck} pendente.`);
-      await this.finishTargetDispatch({
+      const confirmed = await this.finishTargetDispatch({
         jobs: jobs.map((job) => job.finalPromise),
         cycleId,
         total: mensagens.length,
@@ -4755,7 +4808,11 @@ export class BotService extends EventEmitter {
         trigger,
         timeline
       });
-      this.stopMonitoringAfterTargetDispatch(cycleId);
+      // If a close superseded this attempt while the ACK was in flight, a
+      // positive or ambiguous result still consumes this arm, never a new one.
+      const closedDuringRelay = this.activeSendCycleId === cycleId && this.grupoJaFechouDepoisDoInicio
+        && this.sock === sock && (confirmed > 0 || timeline.unconfirmedMessages?.length);
+      this.stopMonitoringAfterTargetDispatch(closedDuringRelay ? this.sendCycleId : cycleId, confirmed, mensagens.length);
     } catch (error) {
       if (dispatchGateToken && !dispatchGateSettled) {
         dispatchGateSettled = true;
@@ -4820,11 +4877,32 @@ export class BotService extends EventEmitter {
       trigger: input.trigger,
       mode: this.monitoringMode
     });
-    this.addStatusEvent("dispatch", `${triggerLabelForEvent(input.trigger)} confirmado: ${confirmed}/${input.total}.`);
+    this.addStatusEvent("dispatch", `${triggerLabelForEvent(input.trigger)} · ${confirmed}/${input.total} aceita(s) pelo WhatsApp.`);
     this.activeRouteByCycle.delete(input.cycleId);
     this.routeMessageIdsByCycle.delete(input.cycleId);
     this.acceptedMessageCountByCycle.delete(input.cycleId);
     if (this.activeSignalProfileTimeline === input.timeline) this.activeSignalProfileTimeline = undefined;
+    return confirmed;
+  }
+
+  // A close can arrive before a negative ACK. The original close handler
+  // could not safely release the pending lane until the refusal arrived.
+  private async resolveLateGroupRejection(jid: string, cycleId: number, recovery: TargetRecovery) {
+    if (!recovery.armed || !this.monitoringEnabled || this.activeSendCycleId !== cycleId
+      || !this.grupoJaFechouDepoisDoInicio || this.hasUnresolvedRelay(cycleId)
+      || recovery.blocked || recovery.check || recovery.connectionId !== this.activeConnectionId
+      || recovery.socket !== this.sock || jid !== this.preparedTargetJid) return;
+    if (this.groupState === "closed") {
+      this.releaseUnsentCycleOnClose();
+      this.scheduleClosingWarmup();
+    } else if (this.groupState === "open") {
+      const openingCycle = this.sendCycleId;
+      recovery.check = this.checkGroupAfterRejection(jid, openingCycle, recovery);
+      await recovery.check;
+      if (recovery.blocked || openingCycle !== this.sendCycleId || this.activeSendCycleId !== cycleId) return;
+      this.releaseUnsentCycleOnClose();
+      this.handleGroupsUpdate([{ id: jid, announce: false }], recovery.connectionId, this.lastOpeningSignalAt);
+    }
   }
 
   private async retryTargetMessageAfterFailure(
@@ -4833,15 +4911,30 @@ export class BotService extends EventEmitter {
     messageNumber: number,
     cycleId: number,
     error: unknown,
-    timeline: RouteDispatchTimeline
+    timeline: RouteDispatchTimeline,
+    recovery: TargetRecovery = { socket: this.sock, connectionId: this.activeConnectionId, armed: this.monitoringEnabled }
   ): Promise<string | false> {
-    if (cycleId !== this.sendCycleId || this.stopping) return false;
+    if (this.stopping) return false;
+    if (cycleId !== this.sendCycleId) {
+      if (error instanceof RejectedSend) {
+        if (error.code === "420" && !error.waitRequested) await this.resolveLateGroupRejection(jid, cycleId, recovery);
+        throw error;
+      }
+      return false;
+    }
     const firstMessage = this.getErrorMessage(error);
     if (error instanceof UnconfirmedSend) throw error;
     if (error instanceof RejectedSend) {
       this.groupMetadataCache.delete(jid);
       this.preparedSenderKeys?.invalidate(jid);
-      if (!["500", "503"].includes(error.code)) throw error;
+      if (error.waitRequested || ["403", "429", "463"].includes(error.code)) recovery.blocked = firstMessage;
+      if (recovery.blocked || !["420", "500", "503"].includes(error.code)) throw error;
+      if (error.code === "420") {
+        if (recovery.check) throw error;
+        this.addTimelineEvent(timeline, "Recusa 420", Date.now(), "warning", "Conferindo a permissão atual do grupo antes de tentar novamente.");
+        this.logger.warning("WhatsApp recusou a mensagem (420). Vou conferir o grupo antes de uma única nova tentativa.");
+        recovery.check = this.checkGroupAfterRejection(jid, cycleId, recovery);
+      }
     }
     if (this.isConnectionUnavailableError(firstMessage)) {
       if (this.hasUnresolvedRelay(cycleId) || this.acceptedMessageCountByCycle.get(cycleId)) throw error;
@@ -4854,23 +4947,28 @@ export class BotService extends EventEmitter {
     }
     if (!(error instanceof RejectedSend) && !this.isRetryableSendError(firstMessage)) throw error;
 
-    timeline.retryUsed = true;
     const firstNotAcceptable = this.isNotAcceptableError(firstMessage);
     if (firstNotAcceptable) {
       timeline.notAcceptableCount += 1;
       this.scheduleNotAcceptableDiagnosis(jid, cycleId);
     }
 
-    const delays = error instanceof RejectedSend ? [250] : firstNotAcceptable ? NOT_ACCEPTABLE_RETRY_DELAYS_MS : GENERIC_RETRY_DELAYS_MS;
+    const delays = error instanceof RejectedSend ? [error.code === "420" ? 0 : 250] : firstNotAcceptable ? NOT_ACCEPTABLE_RETRY_DELAYS_MS : GENERIC_RETRY_DELAYS_MS;
     for (let attempt = 0; attempt < delays.length; attempt += 1) {
       if (cycleId !== this.sendCycleId) return false;
-      await this.delay(delays[attempt]);
+      if (delays[attempt]) await this.delay(delays[attempt]);
+      if (recovery.check) await recovery.check;
+      if (recovery.blocked) throw new Error(recovery.blocked);
       if (cycleId !== this.sendCycleId || this.stopping) return false;
+      if (recovery.socket !== this.sock || recovery.connectionId !== this.activeConnectionId
+        || (recovery.armed && !this.monitoringEnabled) || this.sock?.ws?.isOpen === false) return false;
+      if (timeline.acceptedMessages?.includes(messageNumber) || timeline.unconfirmedMessages?.includes(messageNumber)) return false;
       try {
-        this.addTimelineEvent(timeline, `Retry ${messageNumber}.${attempt + 1}`, Date.now(), "info", firstMessage);
         if (!this.sock) throw new Error("Não há conexão ativa para retry.");
         const sent = this.buildRelayTextMessage(this.sock, jid, mensagem);
         const messageId = String(sent.key.id);
+        timeline.retryUsed = true;
+        this.addTimelineEvent(timeline, `Retry ${messageNumber}.${attempt + 1}`, Date.now(), "info", firstMessage);
         this.trackOutboundRaceMessage(jid, messageId, messageNumber, cycleId, timeline, Date.now());
         try {
           await this.relayPreparedMessage(this.sock, jid, sent, false);
@@ -4882,6 +4980,11 @@ export class BotService extends EventEmitter {
         this.appendRouteMessageId(cycleId, messageId);
         return messageId || false;
       } catch (nextError) {
+        if (nextError instanceof UnconfirmedSend) throw nextError;
+        if (nextError instanceof RejectedSend) {
+          if (nextError.waitRequested || ["403", "420", "429", "463"].includes(nextError.code)) recovery.blocked = nextError.message;
+          throw nextError;
+        }
         const nextMessage = this.getErrorMessage(nextError);
         if (this.isNotAcceptableError(nextMessage)) {
           timeline.notAcceptableCount += 1;
@@ -4912,7 +5015,7 @@ export class BotService extends EventEmitter {
     });
   }
 
-  private stopMonitoringAfterTargetDispatch(cycleId: number) {
+  private stopMonitoringAfterTargetDispatch(cycleId: number, confirmed = 0, total = 0) {
     if (cycleId !== this.sendCycleId) return;
     if (this.targetSimulationCycles.has(cycleId)) return;
     if (this.monitoringMode !== "target") return;
@@ -4929,7 +5032,8 @@ export class BotService extends EventEmitter {
     this.invalidateInternalWarmState();
     this.clearHealthCheckTimer();
     this.clearWarmKeepAliveTimer();
-    this.logger.warning("Disparo no grupo alvo finalizado. Bot parado automaticamente para evitar mensagens duplicadas.");
+    if (!confirmed) this.logger.error("Nenhuma mensagem confirmada pelo WhatsApp. Bot parado. Confira o grupo e a falha na Timeline antes de rearmar.");
+    else this.logger.info(`WhatsApp aceitou ${confirmed}/${total} mensagem(ns). Bot parado para evitar duplicidade.`);
     this.keepIdlePreparationAlive();
     this.emitSnapshot();
   }
@@ -5982,23 +6086,60 @@ export class BotService extends EventEmitter {
     return (config.rotasMonitoradas || []).join(" | ") || "nenhuma rota configurada";
   }
 
-  private async waitUntilGroupAcceptsMessages(jid: string, cycleId: number) {
-    const checks = [0, 60, 90, 120, 180, 240, 320, 420, 560];
-
-    for (const wait of checks) {
-      if (cycleId !== this.sendCycleId) return false;
-      if (wait > 0) await this.delay(wait);
-
+  private async checkGroupAfterRejection(jid: string, cycleId: number, recovery: TargetRecovery) {
+    const current = () => cycleId === this.sendCycleId && !this.stopping && (!recovery.armed || this.monitoringEnabled)
+      && this.activeConnectionId === recovery.connectionId && this.sock === recovery.socket
+      && this.status === "connected" && this.sock?.ws?.isOpen !== false
+      && this.preparedTargetJid === jid && this.getActiveMonitoringGroup().jid === jid;
+    await this.delay(REJECTION_420_WAIT_MS);
+    if (!current() || recovery.blocked) {
+      recovery.blocked ??= "Recusa 420. O ciclo ou a conexão mudou. Nova tentativa cancelada.";
+      return;
+    }
+    // Supersede any query started before the rejection, including warmup.
+    this.invalidateInternalWarmState(true);
+    const generation = this.warmGeneration;
+    let metadata;
+    try {
+      metadata = await this.refreshGroupMetadata(jid);
+    } catch {
+      recovery.blocked = "Recusa 420. Falha ao consultar o grupo. Não foi possível autorizar um novo envio.";
+      return;
+    }
+    if (!current() || generation !== this.warmGeneration || metadata?.id !== jid || !this.currentUserInTargetGroup) {
+      recovery.blocked = "Recusa 420. Não foi possível confirmar a conta e o grupo desta tentativa.";
+      return;
+    }
+    if (metadata.announce === true) {
+      recovery.blocked = "Recusa 420. O WhatsApp confirmou que o grupo está fechado.";
+      // Use the same transition as an official close. Never requeue a batch
+      // with an accepted message or an outstanding ACK.
+      if (recovery.armed && !this.hasUnresolvedRelay(cycleId)) {
+        this.handleGroupsUpdate([{ id: jid, announce: true }], recovery.connectionId);
+      }
+      return;
+    }
+    if (metadata.announce !== false || this.groupState === "closed") {
+      recovery.blocked = "Recusa 420. A abertura do grupo não foi confirmada.";
+      return;
+    }
+    // Baileys marks distribution recipients before sendNode, even if the
+    // server then rejects the message. Reset only that group's delivery
+    // markers, never its sender key, device sessions or account credentials.
+    const keys = recovery.socket.authState?.keys;
+    if (!recovery.blocked && !this.hasUnresolvedRelay(cycleId) && keys?.set) {
       try {
-        const metadata = await this.refreshGroupMetadata(jid);
-        if (metadata?.announce === false) return true;
+        await this.withTimeout(keys.set({ "sender-key-memory": { [jid]: null } }), SOCKET_QUERY_TIMEOUT_MS);
       } catch {
-        return true;
+        recovery.blocked = "Recusa 420. Falha ao atualizar a preparação do grupo. Nova tentativa cancelada.";
+        return;
       }
     }
-
-    this.logger.warning("O evento de abertura chegou, mas o servidor ainda pode estar atualizando o grupo.");
-    return false;
+    if (!current() || generation !== this.warmGeneration || recovery.blocked) {
+      recovery.blocked ??= "Recusa 420. O grupo ou a conexão mudou durante a preparação.";
+      return;
+    }
+    this.logger.info("Grupo aberto e participação confirmada após a recusa 420. Tentando novamente sem cache.");
   }
 
   private async diagnoseNotAcceptable(jid: string, cycleId: number) {

@@ -9,8 +9,9 @@ type Pending = {
 
 export class UnconfirmedSend extends Error {}
 export class RejectedSend extends Error {
-  constructor(readonly code: string) {
-    super(`O WhatsApp recusou a mensagem (código ${code}).`);
+  constructor(readonly code: string, readonly waitRequested = false) {
+    super(`O WhatsApp recusou a mensagem (código ${code}).` +
+      (waitRequested ? " O servidor pediu para aguardar. Reenvio automático suspenso." : ""));
   }
 }
 
@@ -27,7 +28,10 @@ export class GroupSendConfirmations {
     if (this.socket === socket) return;
     this.detach(this.socket);
     this.socket = socket;
-    socket.ws?.on?.("CB:ack,class:message", this.onAck);
+    // Baileys can emit messages.update synchronously with only the error code.
+    // Read the original ACK first so a server request to wait is not lost.
+    if (socket.ws?.prependListener) socket.ws.prependListener("CB:ack,class:message", this.onAck);
+    else socket.ws?.on?.("CB:ack,class:message", this.onAck);
     socket.ev?.on?.("messages.update", this.onUpdates);
     socket.ev?.on?.("message-receipt.update", this.onReceipts);
   }
@@ -88,15 +92,16 @@ export class GroupSendConfirmations {
     this.evidence(jid, id, delivered);
   }
 
-  private reject(jid: string, id: string, code: unknown) {
+  private reject(jid: string, id: string, code: unknown, waitRequested = false) {
     const entry = this.pending.get(id);
-    if (entry && entry.jid === jid) this.fail(id, entry, new RejectedSend(String(code || "desconhecido").slice(0, 32)));
+    if (entry && entry.jid === jid) this.fail(id, entry, new RejectedSend(String(code || "desconhecido").slice(0, 32), waitRequested));
   }
 
   private onAck = (node: any) => {
     const attrs = node?.attrs;
     if (node?.tag !== "ack" || attrs?.class !== "message" || !attrs.id || !attrs.from) return;
-    if (attrs.error && attrs.error !== "0") this.reject(attrs.from, attrs.id, attrs.error);
+    if (attrs.error && attrs.error !== "0") this.reject(attrs.from, attrs.id, attrs.error,
+      attrs.retry_after != null || attrs["retry-after"] != null || attrs.retryAfter != null);
     else this.accept(attrs.from, attrs.id, false);
   };
 

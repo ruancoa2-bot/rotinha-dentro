@@ -330,6 +330,261 @@ test("recusa do servidor não vira sucesso e não gera repetição automática",
   assert.equal(bot.dispatchQueueStore.all()[0].status, "failed");
 });
 
+const groupInfo = (announce = false) => ({ id: group, announce, participants: [{ id: "222@lid" }] });
+
+function armCodes(bot) {
+  bot.configStore.save({ targetDispatchMode: "manual", codigosMensagensAlvo: ["A-1"] });
+  bot.preparedTargetDispatchMode = "manual";
+  bot.pendingOcrMessages = [];
+  bot.groupState = "closed";
+  bot.grupoJaFechouDepoisDoInicio = true;
+  bot.prepareSendPlan();
+}
+
+test("abertura oficial com código manual e recusa 420 revalida o grupo e exige confirmação do novo ID", async t => {
+  const { bot, sock } = fixture(t);
+  armCodes(bot);
+  const order = [];
+  const changes = [];
+  sock.authState = { keys: { set: async data => { changes.push(data); } } };
+  bot.delay = async ms => { order.push(ms); };
+  sock.groupMetadata = async jid => { order.push(jid); return groupInfo(); };
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  await tick();
+  assert.equal(sock.calls.length, 1);
+  assert.deepEqual(order, []);
+  assert.deepEqual(changes, []);
+  const first = sock.calls[0].messageId;
+  sock.ack(first, "420");
+  sock.status(first, 0);
+  await tick();
+  assert.deepEqual(order, [1000, group]);
+  assert.deepEqual(changes, [{ "sender-key-memory": { [group]: null } }]);
+  assert.equal(sock.calls.length, 2);
+  const retry = sock.calls[1];
+  assert.notEqual(first, retry.messageId);
+  assert.deepEqual(retry.content, sock.calls[0].content);
+  assert.equal(retry.useUserDevicesCache, false);
+  assert.equal(retry.useCachedGroupMetadata, false);
+  sock.ack(first);
+  assert.equal(bot.getRoutes()[0].confirmedCount, 0);
+  sock.ack(retry.messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.getRoutes()[0].status, "accepted");
+  assert.deepEqual(bot.getRoutes()[0].sentMessageIds, [retry.messageId]);
+  assert.equal(bot.getRoutes()[0].dispatchTimeline.retryUsed, true);
+  assert.ok(bot.getRoutes()[0].dispatchTimeline.events.some(event => /420/.test(event.label)));
+  sock.receipt(retry.messageId);
+  assert.equal(bot.getRoutes()[0].status, "sent");
+  assert.equal(sock.calls.length, 2);
+});
+
+test("420 no segundo código da imagem via messages.update não repete o primeiro", async t => {
+  const { bot, sock, start } = fixture(t, 2);
+  sock.groupMetadata = async () => groupInfo();
+  sock.receipt(await start());
+  await tick();
+  sock.ev.emit("messages.update", [{ key: { id: sock.calls[1].messageId, fromMe: true, remoteJid: group },
+    update: { status: 0, messageStubParameters: ["420"] } }]);
+  await tick();
+  assert.deepEqual(sock.calls.map(call => call.content.conversation), ["Cliente A-1", "Cliente B-2", "Cliente B-2"]);
+  sock.receipt(sock.calls[2].messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.getRoutes()[0].confirmedCount, 2);
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+});
+
+test("nova recusa 420 encerra o lote com falha explícita, sem insistir nem liberar mais mensagens", async t => {
+  const { bot, sock, start } = fixture(t, 2);
+  sock.groupMetadata = async () => groupInfo();
+  sock.ack(await start(), "420");
+  await tick();
+  sock.ack(sock.calls[1].messageId, "420");
+  await bot.activeSendCycle;
+  assert.equal(sock.calls.length, 2);
+  assert.equal(bot.getRoutes()[0].status, "failed");
+  assert.equal(bot.ocrRouteSelection.dispatchState, "failed");
+  assert.ok(bot.logger.all().some(entry => /Nenhuma mensagem confirmada/.test(entry.message)));
+  assert.equal(bot.monitoringEnabled, false);
+});
+
+for (const mode of ["ocr", "manual"]) {
+  test(`420 com grupo fechado preserva ${mode} e aguarda uma nova abertura`, async t => {
+    const { bot, sock } = fixture(t);
+    if (mode === "manual") armCodes(bot);
+    bot.scheduleClosingWarmup = () => {};
+    sock.groupMetadata = async () => groupInfo(true);
+    bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+    await tick();
+    const cycle = bot.activeSendCycle;
+    sock.ack(sock.calls[0].messageId, "420");
+    await cycle;
+    assert.equal(sock.calls.length, 1);
+    assert.equal(bot.groupState, "closed");
+    assert.equal(bot.monitoringEnabled, true);
+    assert.equal(bot.getRoutes()[0].status, "failed");
+    if (mode === "ocr") assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+    sock.groupMetadata = async () => groupInfo();
+    bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+    await tick();
+    assert.equal(sock.calls.length, 2);
+    assert.deepEqual(sock.calls[1].content, sock.calls[0].content);
+    sock.receipt(sock.calls[1].messageId);
+    await bot.activeSendCycle;
+    assert.equal(bot.getRoutes().filter(route => route.status === "sent").length, 1);
+    if (mode === "ocr") assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  });
+}
+
+for (const mode of ["ocr", "manual"]) {
+  for (const reopened of [false, true]) {
+    test(`420 chega depois de fechar o grupo em ${mode} com reabertura antecipada = ${reopened}`, async t => {
+      const { bot, sock } = fixture(t);
+      if (mode === "manual") armCodes(bot);
+      bot.scheduleClosingWarmup = () => {};
+      const announce = closed => bot.handleGroupsUpdate([{ id: group, announce: closed }], bot.activeConnectionId);
+      sock.groupMetadata = async () => groupInfo();
+      announce(false);
+      await tick();
+      const cycle = bot.activeSendCycle;
+      announce(true);
+      if (reopened) announce(false);
+      assert.equal(sock.calls.length, 1);
+      sock.ack(sock.calls[0].messageId, "420");
+      await cycle;
+      if (!reopened) {
+        assert.equal(sock.calls.length, 1);
+        assert.equal(bot.monitoringEnabled, true);
+        if (mode === "ocr") assert.equal(bot.ocrRouteSelection.dispatchState, "waiting");
+        announce(false);
+      }
+      await tick();
+      assert.equal(sock.calls.length, 2);
+      sock.receipt(sock.calls[1].messageId);
+      await bot.activeSendCycle;
+      assert.equal(bot.getRoutes().filter(route => route.status === "sent").length, 1);
+      if (mode === "ocr") assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+    });
+  }
+}
+
+test("420 não autoriza retry por cache, grupo errado, ausência de vínculo ou falha da consulta", async t => {
+  for (const metadata of [{ ...groupInfo(), id: "outro@g.us" }, { ...groupInfo(), participants: [] },
+    { ...groupInfo(), announce: undefined }, undefined]) {
+    const { bot, sock, start } = fixture(t);
+    bot.groupMetadataCache.set(group, groupInfo());
+    bot.currentUserInTargetGroup = true;
+    sock.groupMetadata = async () => {
+      if (!metadata) throw new Error("timeout");
+      return metadata;
+    };
+    sock.ack(await start(), "420");
+    await bot.activeSendCycle;
+    assert.equal(sock.calls.length, 1);
+    assert.equal(bot.getRoutes()[0].status, "failed");
+    assert.ok(!bot.getRoutes()[0].dispatchTimeline.retryUsed);
+  }
+});
+
+test("recusa com solicitação para aguardar prevalece sobre updates simultâneos", async t => {
+  const { bot, sock, start } = fixture(t);
+  sock.ws.on("CB:ack,class:message", node => sock.ev.emit("messages.update", [{
+    key: { id: node.attrs.id, remoteJid: group, fromMe: true }, update: { status: 0, messageStubParameters: ["420"] }
+  }]));
+  sock.groupMetadata = async () => groupInfo();
+  const id = await start();
+  sock.ws.emit("CB:ack,class:message", { tag: "ack", attrs: { class: "message", id, from: group, error: "420", retry_after: "60" } });
+  await bot.activeSendCycle;
+  assert.equal(sock.calls.length, 1);
+  assert.equal(bot.getRoutes()[0].status, "failed");
+  assert.ok(bot.logger.all().some(entry => /pediu para aguardar/.test(entry.message)));
+});
+
+test("fechamento e reabertura durante a conferência do 420 não duplicam a imagem", async t => {
+  const { bot, sock, start } = fixture(t);
+  bot.scheduleClosingWarmup = () => {};
+  let release;
+  sock.groupMetadata = () => new Promise(resolve => { release = resolve; });
+  const id = await start();
+  const rejected = bot.activeSendCycle;
+  sock.ack(id, "420");
+  await tick();
+  bot.handleGroupsUpdate([{ id: group, announce: true }, { id: group, announce: false }], bot.activeConnectionId);
+  await tick();
+  release(groupInfo());
+  await rejected;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sending");
+  assert.equal(sock.calls.length, 2);
+  sock.receipt(sock.calls[1].messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+});
+
+test("parar, trocar a conexão ou mudar participantes durante a recuperação do 420 cancela o retry", async t => {
+  for (const change of ["stop", "socket", "participants"]) {
+    const { bot, sock, start } = fixture(t);
+    sock.groupMetadata = async () => groupInfo();
+    let release;
+    sock.authState = { keys: { set: () => new Promise(resolve => { release = resolve; }) } };
+    const id = await start();
+    const cycle = bot.activeSendCycle;
+    sock.ack(id, "420");
+    await tick();
+    if (change === "stop") bot.disableMonitoring();
+    if (change === "socket") ++bot.activeConnectionId;
+    if (change === "participants") bot.handleGroupParticipantsUpdate({ id: group }, bot.activeConnectionId);
+    release();
+    await cycle;
+    assert.equal(sock.calls.length, 1);
+    assert.equal(bot.getRoutes()[0].confirmedCount, 0);
+  }
+});
+
+test("420 seguido de timeout no novo ID não gera outra tentativa e aceita um recibo tardio", async t => {
+  const { bot, sock, start } = fixture(t);
+  sock.groupMetadata = async () => groupInfo();
+  const id = await start();
+  bot.groupConfirmations.waitMs = 40;
+  sock.ack(id, "420");
+  await bot.activeSendCycle;
+  assert.equal(sock.calls.length, 2);
+  assert.equal(bot.getRoutes()[0].status, "failed");
+  assert.deepEqual(bot.getRoutes()[0].dispatchTimeline.unconfirmedMessages, [1]);
+  sock.receipt(sock.calls[1].messageId);
+  assert.equal(bot.getRoutes()[0].status, "sent");
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+});
+
+test("aviso em texto não libera códigos no grupo fechado nem duplica o evento oficial", async t => {
+  const { bot, sock } = fixture(t);
+  armCodes(bot);
+  const notice = () => bot.handleMessages([{ key: { remoteJid: group }, message: { conversation: "Ainda não abriu" } }], bot.activeConnectionId);
+  sock.groupMetadata = async () => groupInfo(true);
+  await notice();
+  assert.equal(sock.calls.length, 0);
+  assert.equal(bot.groupState, "closed");
+  let release;
+  sock.groupMetadata = () => new Promise(resolve => { release = resolve; });
+  const pending = notice();
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  assert.equal(sock.calls.length, 1);
+  release(groupInfo());
+  await pending;
+  await tick();
+  sock.receipt(sock.calls[0].messageId);
+  await bot.activeSendCycle;
+  assert.equal(sock.calls.length, 1);
+  assert.equal(bot.getRoutes()[0].status, "sent");
+});
+
+test("disparo pelo botão não usa a abertura antiga se a permissão não puder ser consultada", async t => {
+  const { bot, sock } = fixture(t);
+  bot.getCurrentInternalWarmState = () => "ready";
+  sock.groupMetadata = async () => { throw new Error("tempo esgotado"); };
+  assert.equal(await bot.manualDispatch(), false);
+  assert.equal(sock.calls.length, 0);
+});
+
 test("recusa temporária permite só uma nova tentativa sem cache e exige ACK do novo ID", async t => {
   const { bot, sock, start } = fixture(t);
   const id = await start();
@@ -440,6 +695,25 @@ test("fechar e reabrir o grupo antes do ACK não dispara a mesma rota duas vezes
   sock.receipt(id);
   await cycle;
   assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+});
+
+test("recibo positivo após fechar e reabrir consome o disparo manual, mesmo com outro aviso", async t => {
+  const { bot, sock } = fixture(t);
+  armCodes(bot);
+  bot.scheduleClosingWarmup = () => {};
+  const announce = closed => bot.handleGroupsUpdate([{ id: group, announce: closed }], bot.activeConnectionId);
+  announce(false);
+  await tick();
+  const cycle = bot.activeSendCycle;
+  assert.equal(await bot.manualDispatch(), false);
+  announce(true);
+  announce(false);
+  sock.receipt(sock.calls[0].messageId);
+  await cycle;
+  announce(false);
+  assert.equal(sock.calls.length, 1);
+  assert.equal(bot.monitoringEnabled, false);
+  assert.equal(bot.getRoutes()[0].status, "sent");
 });
 
 test("erro de transporte depois da chamada não cria outra mensagem nem simula um ACK", async t => {
