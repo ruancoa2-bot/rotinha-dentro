@@ -341,6 +341,187 @@ function armCodes(bot) {
   bot.prepareSendPlan();
 }
 
+test("códigos armados recuperam uma abertura perdida pelo timer sem esperar nova mensagem", async t => {
+  const { bot, sock } = fixture(t);
+  armCodes(bot);
+  bot.groupMetadataCache.set(group, groupInfo(true));
+  bot.lastFullMetadataWarmAt = Date.now();
+  let queries = 0;
+  sock.groupMetadata = async () => { queries++; return groupInfo(); };
+  await Promise.all([bot.runWarmKeepAlive("timer"), bot.runWarmKeepAlive("timer")]);
+  assert.equal(queries, 1);
+  assert.equal(sock.calls.length, 1);
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  sock.receipt(sock.calls[0].messageId);
+  await bot.activeSendCycle;
+  assert.equal(sock.calls.length, 1);
+  assert.equal(bot.getRoutes()[0].dispatchTimeline.openingSignal, "metadata_check");
+  assert.equal(bot.getRoutes()[0].status, "sent");
+});
+
+test("aviso do sistema exige fechamento anterior e confirma a permissão atual para enviar os códigos", async t => {
+  const { bot, sock } = fixture(t);
+  armCodes(bot);
+  bot.groupState = "open";
+  bot.grupoJaFechouDepoisDoInicio = false;
+  bot.scheduleClosingWarmup = () => {};
+  const notice = () => bot.handleMessages([{ key: { remoteJid: group }, messageStubType: 26,
+    messageStubParameters: ["off"] }], bot.activeConnectionId);
+  sock.groupMetadata = async () => groupInfo();
+  await notice();
+  assert.equal(sock.calls.length, 0);
+  sock.groupMetadata = async () => groupInfo(true);
+  await notice();
+  assert.equal(bot.groupState, "closed");
+  assert.equal(sock.calls.length, 0);
+  sock.groupMetadata = async () => ({ ...groupInfo(), participants: [] });
+  await notice();
+  assert.equal(sock.calls.length, 0);
+  sock.groupMetadata = async () => groupInfo();
+  await notice();
+  assert.equal(sock.calls.length, 1);
+  sock.receipt(sock.calls[0].messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.getRoutes()[0].status, "sent");
+});
+
+test("resposta atrasada da checagem manual não vence fechamento oficial, parada ou troca de grupo", async t => {
+  for (const change of ["close", "stop", "group"]) {
+    const { bot, sock } = fixture(t);
+    armCodes(bot);
+    bot.scheduleClosingWarmup = () => {};
+    let release;
+    sock.groupMetadata = () => new Promise(resolve => { release = resolve; });
+    const check = bot.runWarmKeepAlive("timer");
+    if (change === "close") bot.handleGroupsUpdate([{ id: group, announce: true }], bot.activeConnectionId);
+    if (change === "stop") bot.disableMonitoring();
+    if (change === "group") bot.configStore.save({ grupoAlvoJid: "outro@g.us" });
+    release(groupInfo());
+    await check;
+    assert.equal(sock.calls.length, 0);
+  }
+});
+
+for (const mode of ["manual", "ocr"]) {
+  test(`queda durante prioridade em ${mode} preserva o plano e ignora a autorização da conexão antiga`, async t => {
+    const { bot, sock } = fixture(t);
+    if (mode === "manual") armCodes(bot);
+    bot.scheduleReconnect = () => { bot.status = "reconnecting"; };
+    bot.groups = [{ id: group, name: "Rotas" }];
+    let release, requests = 0;
+    bot.dispatchGateRequester = () => ++requests === 1
+      ? new Promise(resolve => { release = resolve; })
+      : Promise.resolve({ token: "new", waitedMs: 0 });
+    bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+    const firstCycle = bot.activeSendCycle;
+    // Cover a disconnect both before and after the audit microtask.
+    if (mode === "manual") await tick();
+    assert.equal(sock.calls.length, 0);
+    await bot.handleConnectionUpdate({ connection: "close", lastDisconnect: { error: Object.assign(new Error("closed"), { output: { statusCode: 408 } }) } }, bot.activeConnectionId);
+    assert.equal(bot.monitoringEnabled, true);
+    assert.equal(bot.activeSendCycle, undefined);
+    assert.equal(bot.dispatchQueueStore.pending().length, 0);
+    const next = transport();
+    next.groupMetadata = async () => groupInfo();
+    bot.sock = next;
+    await bot.handleConnectionUpdate({ connection: "open" }, ++bot.activeConnectionId);
+    await tick();
+    assert.equal(requests, 2);
+    assert.equal(next.calls.length, 1);
+    assert.equal(next.calls[0].content.conversation, "Cliente A-1");
+    next.receipt(next.calls[0].messageId);
+    await bot.activeSendCycle;
+    release({ token: "old", waitedMs: 600 });
+    await firstCycle;
+    assert.equal(sock.calls.length, 0);
+    assert.equal(next.calls.length, 1);
+    assert.equal(bot.getRoutes().filter(route => route.status === "sent").length, 1);
+    assert.equal(bot.performanceMetrics.lastDispatchTimeline.deliveredMessages.length, 1);
+    if (mode === "ocr") assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+  });
+}
+
+test("socket fechado antes do primeiro relay mantém códigos armados para verificação posterior", async t => {
+  const { bot, sock } = fixture(t);
+  armCodes(bot);
+  bot.dispatchGateRequester = async () => {
+    sock.ws.isOpen = false;
+    return { token: "old", waitedMs: 100 };
+  };
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  await bot.activeSendCycle;
+  assert.equal(sock.calls.length, 0);
+  assert.equal(bot.monitoringEnabled, true);
+  assert.equal(bot.grupoJaFechouDepoisDoInicio, true);
+  sock.ws.isOpen = true;
+  sock.groupMetadata = async () => groupInfo();
+  bot.dispatchGateRequester = undefined;
+  bot.lastOpeningSignalAt = Date.now() - 5000;
+  await bot.runWarmKeepAlive("timer");
+  await tick();
+  assert.equal(sock.calls.length, 1);
+  sock.receipt(sock.calls[0].messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.getRoutes()[0].status, "sent");
+});
+
+test("queda após a escrita conserva o resultado incerto sem disparar novamente ao reconectar", async t => {
+  const { bot, sock } = fixture(t);
+  armCodes(bot);
+  bot.scheduleReconnect = () => { bot.status = "reconnecting"; };
+  bot.groups = [{ id: group, name: "Rotas" }];
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  await tick();
+  const first = bot.activeSendCycle;
+  assert.equal(sock.calls.length, 1);
+  await bot.handleConnectionUpdate({ connection: "close", lastDisconnect: { error: Object.assign(new Error("closed"), { output: { statusCode: 408 } }) } }, bot.activeConnectionId);
+  await first;
+  const next = transport();
+  next.groupMetadata = async () => groupInfo();
+  next.groupFetchAllParticipating = async () => ({ [group]: { ...groupInfo(), subject: "Rotas" } });
+  bot.sock = next;
+  await bot.handleConnectionUpdate({ connection: "open" }, ++bot.activeConnectionId);
+  await tick();
+  assert.equal(next.calls.length, 0);
+  assert.deepEqual(bot.getRoutes()[0].dispatchTimeline.unconfirmedMessages, [1]);
+});
+
+test("o botão manual não anuncia um disparo se a conta mudar de grupo durante a consulta", async t => {
+  const { bot, sock } = fixture(t);
+  armCodes(bot);
+  bot.getCurrentInternalWarmState = () => "ready";
+  sock.groupMetadata = async () => {
+    bot.configStore.save({ grupoAlvoJid: "outro@g.us" });
+    return groupInfo();
+  };
+  assert.equal(await bot.manualDispatch(), false);
+  assert.equal(sock.calls.length, 0);
+});
+
+test("outro grupo já aberto não aproveita fechamento ou autorização do alvo anterior", async t => {
+  const { bot, sock } = fixture(t);
+  armCodes(bot);
+  bot.resolveConfiguredGroup = async () => {};
+  bot.startWarmKeepAlive = async () => true;
+  const other = "new@g.us";
+  await bot.saveGroup("Novo", other, "Novo");
+  bot.prepareSendPlan();
+  assert.equal(bot.grupoJaFechouDepoisDoInicio, false);
+  sock.groupMetadata = async () => ({ ...groupInfo(), id: other });
+  await bot.runWarmKeepAlive("timer");
+  assert.equal(sock.calls.length, 0);
+  bot.scheduleClosingWarmup = () => {};
+  let release;
+  bot.dispatchGateRequester = () => new Promise(resolve => { release = resolve; });
+  bot.handleGroupsUpdate([{ id: other, announce: true }, { id: other, announce: false }], bot.activeConnectionId);
+  const previousCycle = bot.activeSendCycle;
+  await bot.saveGroup("Rotas", group, "Rotas");
+  release({ token: "stale", waitedMs: 600 });
+  await previousCycle;
+  assert.equal(sock.calls.length, 0);
+  assert.equal(bot.dispatchQueueStore.pending().length, 0);
+});
+
 test("abertura oficial com código manual e recusa 420 revalida o grupo e exige confirmação do novo ID", async t => {
   const { bot, sock } = fixture(t);
   armCodes(bot);

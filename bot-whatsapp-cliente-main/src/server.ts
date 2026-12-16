@@ -1238,7 +1238,9 @@ async function handleAction(bot: BotProcessProxy, action: string, body: any, cli
       await bot.simulateOpening();
       break;
     case "manual-dispatch":
-      await bot.manualDispatch();
+      if (!await bot.manualDispatch()) {
+        throw new HttpError(409, "O disparo manual não foi iniciado. Confira o grupo e o último aviso na Timeline.");
+      }
       break;
     case "simulate-target-dispatch":
       await bot.simulateTargetDispatchOnTestGroup();

@@ -56,6 +56,7 @@ import {
   SupportMessage
 } from "../../shared/types";
 import { ControlButtons } from "./components/ControlButtons";
+import { DispatchWarning } from "./components/DispatchWarning";
 import { GroupMessageCard } from "./components/GroupMessageCard";
 import { AnalysisImage } from "./components/AnalysisImage";
 import { ClientDebtNotice } from "./components/ClientDebtNotice";
@@ -3219,7 +3220,7 @@ function PanelApp() {
     try {
       const nextSnapshot = await action();
       setSnapshot(nextSnapshot);
-      showActionToast("Ação concluída.");
+      showActionToast(action === botApi.manualDispatch ? "Disparo iniciado. Aguarde a confirmação." : "Ação concluída.");
       return nextSnapshot;
     } catch (error) {
       if (isAuthError(error)) {
@@ -3713,6 +3714,7 @@ function PanelApp() {
             groupState={snapshot.groupState}
           />
 
+          <DispatchWarning snapshot={snapshot} now={incidentClock} />
           <LogsPanel logs={visibleHomeTimelineLogs} clearDisabled={busy} onClear={confirmClearLogs} />
 
           <PerformanceStrip snapshot={snapshot} />
@@ -3843,6 +3845,7 @@ function PanelApp() {
             monitoringMode={snapshot.monitoringMode}
             groupState={snapshot.groupState}
           />
+          <DispatchWarning snapshot={snapshot} now={incidentClock} />
           <LogsPanel logs={snapshot.logs.filter((log) => isImageOperationLog(log.message)).slice(0, 60)} />
         </section>
       ) : null}

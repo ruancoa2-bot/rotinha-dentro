@@ -956,7 +956,7 @@ export class BotService extends EventEmitter {
       return false;
     }
 
-    await this.captureInitialGroupState();
+    await this.captureInitialGroupState(true);
     if (!isCurrent()) return false;
     this.monitoringEnabled = true;
     this.armedAt = Date.now();
@@ -1140,6 +1140,11 @@ export class BotService extends EventEmitter {
     try {
       const metadata = await this.refreshGroupMetadata(targetJid);
       if (!isCurrent()) return false;
+      if ((metadata?.id && metadata.id !== targetJid) || this.getActiveMonitoringGroup().jid !== targetJid) {
+        this.logger.warning("O grupo alvo mudou durante a verificação. Confira o grupo antes de enviar.");
+        this.emitSnapshot();
+        return false;
+      }
       this.groupState = metadata?.announce === false ? "open" : "closed";
     } catch (error) {
       this.logger.warning(`Não consegui confirmar o estado do grupo: ${this.getErrorMessage(error)}`);
@@ -1162,7 +1167,10 @@ export class BotService extends EventEmitter {
 
     const cycleId = ++this.sendCycleId;
     this.grupoJaFechouDepoisDoInicio = false;
-    this.enviarMensagensRapidas(cycleId, "manual", Date.now(), "manual");
+    if (!this.enviarMensagensRapidas(cycleId, "manual", Date.now(), "manual")) {
+      this.emitSnapshot();
+      return false;
+    }
     this.logger.info("Disparo manual acionado pelo painel.");
     this.emitSnapshot();
     return true;
@@ -1494,9 +1502,18 @@ export class BotService extends EventEmitter {
   }
 
   async saveGroup(group: string, groupId?: string, groupName?: string) {
+    const previousGroup = this.configStore.load().grupoAlvoJid;
     const config = groupId
       ? this.configStore.saveGroupById(groupId, groupName || group)
       : this.configStore.saveGroup(group);
+    if (this.monitoringMode === "target" && (!config.grupoAlvoJid || config.grupoAlvoJid !== previousGroup)) {
+      // A close, an outstanding permission read and a grant all belong to
+      // the original group. None can authorize a send to the new target.
+      this.groupStateRevision++;
+      this.sendCycleId++;
+      this.grupoJaFechouDepoisDoInicio = false;
+      this.pendingOcrReconnectDispatch = undefined;
+    }
     this.refreshSocketJidFilterCache(config);
     this.groupState = "unknown";
     this.currentUserInTargetGroup = false;
@@ -2245,6 +2262,18 @@ export class BotService extends EventEmitter {
       this.removeSocketActivityListener?.();
       this.removeSocketActivityListener = undefined;
       const interruptedCycleId = this.activeSendCycleId;
+      // A disconnect while waiting for priority has consumed the opening
+      // latch but has not submitted anything to WhatsApp. Release the old
+      // lane so the next connection does not wait for a stale grant.
+      const beforeRelay = this.monitoringEnabled && this.monitoringMode === "target"
+        && interruptedCycleId !== undefined && interruptedCycleId === this.sendCycleId
+        && this.activeSignalProfileTimeline && !this.activeSignalProfileTimeline.firstRelayCalledAt
+        && !this.hasUnresolvedRelay(interruptedCycleId);
+      if (beforeRelay && this.activeSendTrigger === "automatic" && this.preparedTargetDispatchMode === "manual") {
+        this.grupoJaFechouDepoisDoInicio = true;
+        this.sendCycleId++;
+        this.logger.warning("Conexão interrompida antes do envio. Códigos guardados. Vou conferir a abertura ao reconectar.");
+      }
       if (
         this.monitoringEnabled &&
         this.monitoringMode === "target" &&
@@ -2258,6 +2287,10 @@ export class BotService extends EventEmitter {
           interruptedCycleId
         );
         if (interruptedCycleId && interruptedCycleId === this.sendCycleId) this.sendCycleId += 1;
+      }
+      if (beforeRelay && interruptedCycleId !== this.sendCycleId) {
+        this.markQueuedDispatchAbandoned(interruptedCycleId, "Conexão interrompida antes da primeira tentativa.");
+        this.releaseUnsentCycleOnClose();
       }
       this.sock = undefined;
       this.invalidateInternalWarmState(true);
@@ -2477,7 +2510,12 @@ export class BotService extends EventEmitter {
     this.logger.success(`${this.groups.length} grupos carregados do WhatsApp.`);
   }
 
-  private async captureInitialGroupState(): Promise<void> {
+  private async captureInitialGroupState(freshArm = false): Promise<void> {
+    if (freshArm) {
+      // Never reuse a close observed during a previous arm or in another group.
+      this.grupoJaFechouDepoisDoInicio = false;
+      this.groupState = "unknown";
+    }
     try {
       const revision = this.groupStateRevision;
       const socket = this.sock;
@@ -2490,11 +2528,8 @@ export class BotService extends EventEmitter {
       if (!metadata) return;
       this.lastFullMetadataWarmAt = Date.now();
 
-      await Promise.all([
-        this.prewarmActiveChat(activeGroup.jid),
-        this.prewarmGroupCrypto(metadata)
-      ]);
-
+      // startWarmKeepAlive already handles presence and crypto. Waiting for
+      // them here can lose the opening while the listener is still disarmed.
       if (socket !== this.sock || revision !== this.groupStateRevision || cycleId !== this.sendCycleId
         || this.getActiveMonitoringGroup().jid !== activeGroup.jid) return;
 
@@ -2607,7 +2642,7 @@ export class BotService extends EventEmitter {
     this.criticalDispatchInProgress = false;
   }
 
-  private handleGroupsUpdate(updates: any[], connectionId: number, eventReceivedAt = Date.now()) {
+  private handleGroupsUpdate(updates: any[], connectionId: number, eventReceivedAt = Date.now(), signal: OpeningSignal = "group_update") {
     if (connectionId !== this.activeConnectionId) return;
     if (!this.monitoringEnabled) return;
 
@@ -2667,8 +2702,40 @@ export class BotService extends EventEmitter {
     if (this.sock?.ws?.isOpen === false) return;
     const cycleId = ++this.sendCycleId;
     this.grupoJaFechouDepoisDoInicio = false;
-    this.enviarMensagensRapidas(cycleId, this.monitoringMode === "test" ? "warmup" : "automatic", eventReceivedAt, "group_update");
-    this.logger.info(`⚡ ${activeGroup.label} ABRIU! Disparo acionado.`);
+    const started = this.enviarMensagensRapidas(cycleId, this.monitoringMode === "test" ? "warmup" : "automatic", eventReceivedAt, signal);
+    if (started) this.logger.info(`⚡ ${activeGroup.label} ABRIU! Disparo acionado.`);
+  }
+
+  // A fresh group read can replace a lost event. Never treat an open group
+  // by itself as a transition, or reuse a result from an earlier arm.
+  private applyManualGroupPermission(jid: string, metadata: any, signal: OpeningSignal, eventReceivedAt: number) {
+    if (!this.monitoringEnabled || this.monitoringMode !== "target" || this.preparedTargetDispatchMode !== "manual"
+      || this.status !== "connected" || !this.sock || this.sock.ws?.isOpen === false || this.stopping
+      || this.activeSendCycle || this.preparedTargetJid !== jid || metadata?.id !== jid
+      || typeof metadata.announce !== "boolean" || this.getActiveMonitoringGroup().jid !== jid) return;
+    if (metadata.announce) {
+      if (this.groupState !== "closed" || !this.grupoJaFechouDepoisDoInicio) {
+        this.handleGroupsUpdate([{ id: jid, announce: true }], this.activeConnectionId, eventReceivedAt);
+      }
+      return;
+    }
+    if (!this.grupoJaFechouDepoisDoInicio || !this.preparedMessages.length) return;
+    if (!this.updateMembershipFromMetadata(jid, metadata)) return;
+    this.handleGroupsUpdate([{ id: jid, announce: false }], this.activeConnectionId, eventReceivedAt, signal);
+  }
+
+  private async checkManualGroupNotice(jid: string, signal: OpeningSignal, eventReceivedAt: number) {
+    const cycle = this.sendCycleId, revision = this.groupStateRevision, socket = this.sock;
+    const operation = this.monitoringOperation, connection = this.activeConnectionId;
+    if (this.activeSendCycle || !socket || socket.ws?.isOpen === false) return;
+    try {
+      const metadata = await this.refreshGroupMetadata(jid);
+      if (connection !== this.activeConnectionId || socket !== this.sock || cycle !== this.sendCycleId
+        || revision !== this.groupStateRevision || operation !== this.monitoringOperation) return;
+      this.applyManualGroupPermission(jid, metadata, signal, eventReceivedAt);
+    } catch {
+      this.logger.warning("Não consegui confirmar a permissão do grupo. Códigos guardados para a próxima verificação.");
+    }
   }
 
   private handleGroupParticipantsUpdate(update: any, connectionId: number) {
@@ -2745,7 +2812,14 @@ export class BotService extends EventEmitter {
       }
     }
     for (const msg of messages || []) {
-      if (!msg?.message || msg.key?.remoteJid !== activeGroup.jid || isOld(msg)) continue;
+      if (msg?.key?.remoteJid !== activeGroup.jid || isOld(msg)) continue;
+      if (!imageMode && this.monitoringMode === "target"
+        && msg.messageStubType === (proto?.WebMessageInfo?.StubType?.GROUP_CHANGE_ANNOUNCE ?? 26)) {
+        this.scheduleReactionProcessing(messages);
+        await this.checkManualGroupNotice(activeGroup.jid, "metadata_check", eventReceivedAt);
+        return;
+      }
+      if (!msg.message) continue;
       const content = unwrapWhatsAppMessageContent(msg.message);
 
       const texto =
@@ -2781,21 +2855,8 @@ export class BotService extends EventEmitter {
         // Text can be a false positive ("ainda não abriu"). Only this fallback
         // waits on metadata. An official opening always takes the fast path.
         if (this.monitoringMode === "target") {
-          const cycle = this.sendCycleId, revision = this.groupStateRevision, socket = this.sock;
-          if (this.activeSendCycle || !socket) return;
-          try {
-            const metadata = await this.refreshGroupMetadata(activeGroup.jid);
-            if (connectionId !== this.activeConnectionId || socket !== this.sock || socket.ws?.isOpen === false
-              || cycle !== this.sendCycleId || revision !== this.groupStateRevision || !this.monitoringEnabled
-              || !this.grupoJaFechouDepoisDoInicio || this.activeSendCycle || this.preparedTargetJid !== activeGroup.jid) return;
-            if (metadata?.id !== activeGroup.jid || metadata.announce !== false) {
-              this.logger.info("O aviso por texto não confirmou a abertura. Códigos guardados.");
-              return;
-            }
-          } catch {
-            this.logger.warning("Não consegui confirmar a abertura pelo aviso. Aguardando o evento do grupo.");
-            return;
-          }
+          await this.checkManualGroupNotice(activeGroup.jid, "opening_message", eventReceivedAt);
+          return;
         }
         this.groupStateRevision++;
         this.lastOpeningSignalAt = eventReceivedAt;
@@ -4332,17 +4393,21 @@ export class BotService extends EventEmitter {
     this.acceptedMessageCountByCycle.set(cycleId, 0);
     if (this.monitoringMode === "target") this.activeSignalProfileTimeline = timeline;
     // Inicia o relay antes das gravações de auditoria.
+    const dispatchJid = this.preparedTargetJid;
     const sendCycle =
       this.monitoringMode === "test"
-        ? this.sendFastSequence(this.preparedTargetJid, mensagens, cycleId, eventDetectedAt, sendStartedAt, trigger)
+        ? this.sendFastSequence(dispatchJid, mensagens, cycleId, eventDetectedAt, sendStartedAt, trigger)
         : this.preparedNuclearMode
-        ? this.sendNuclearTargetSequence(this.preparedTargetJid, mensagens, cycleId, eventDetectedAt, sendStartedAt, trigger, timeline)
-        : this.sendAggressiveTargetSequence(this.preparedTargetJid, mensagens, cycleId, eventDetectedAt, sendStartedAt, trigger, timeline);
+        ? this.sendNuclearTargetSequence(dispatchJid, mensagens, cycleId, eventDetectedAt, sendStartedAt, trigger, timeline)
+        : this.sendAggressiveTargetSequence(dispatchJid, mensagens, cycleId, eventDetectedAt, sendStartedAt, trigger, timeline);
     // A faixa seguinte do relay também usa microtasks. Auditoria entra depois,
     // impedindo JSON, histórico e painel de atrasarem a rajada no socket.
     queueMicrotask(() => {
-      this.enqueueDispatch(cycleId, this.preparedTargetJid, mensagens, trigger);
-      const routeId = this.registerRouteDispatch(cycleId, this.preparedTargetJid, mensagens, trigger, timeline);
+      // A close in this same event loop turn can cancel the dispatch before
+      // it is queued. A phantom "sending" item would block the reconnect.
+      if (cycleId !== this.sendCycleId && !timeline.firstRelayCalledAt && this.monitoringMode === "target") return;
+      this.enqueueDispatch(cycleId, dispatchJid, mensagens, trigger);
+      const routeId = this.registerRouteDispatch(cycleId, dispatchJid, mensagens, trigger, timeline);
       this.attachRaceTrackingRoute(cycleId, routeId);
       this.markQueuedDispatchSending(cycleId, routeId);
     });
@@ -4697,6 +4762,7 @@ export class BotService extends EventEmitter {
           if (cycleId !== this.sendCycleId || this.stopping || this.sock !== sock || (trigger === "automatic" && !this.monitoringEnabled)) {
             throw new Error("Ciclo cancelado antes do relay.");
           }
+          if (sock.ws?.isOpen === false) throw new Error("Socket closed before relay");
           const calledAt = Date.now();
           if (!timeline.firstRelayCalledAt) {
             timeline.firstRelayCalledAt = new Date(calledAt).toISOString();
@@ -4818,6 +4884,18 @@ export class BotService extends EventEmitter {
         dispatchGateSettled = true;
         this.dispatchGateFailureReporter?.(dispatchGateToken, this.clientEmail, Date.now());
       }
+      if (cycleId !== this.sendCycleId && !timeline.firstRelayCalledAt) {
+        // An old grant may finish after a successful recovery. Close its
+        // audit record without replacing the result of the newer attempt.
+        timeline.finishedAt = new Date().toISOString();
+        this.addTimelineEvent(timeline, "Ciclo encerrado antes do envio", Date.now(), "info");
+        this.updateRouteDispatch(cycleId, 0, mensagens.length, timeline, true);
+        this.activeRouteByCycle.delete(cycleId);
+        this.routeMessageIdsByCycle.delete(cycleId);
+        this.acceptedMessageCountByCycle.delete(cycleId);
+        if (this.activeSignalProfileTimeline === timeline) this.activeSignalProfileTimeline = undefined;
+        return;
+      }
       this.logger.error(`Erro inesperado no disparo agressivo: ${this.getErrorMessage(error)}`);
       this.addTimelineEvent(timeline, "Erro inesperado", Date.now(), "error", this.getErrorMessage(error));
       this.updateRouteDispatch(cycleId, 0, mensagens.length, timeline, true);
@@ -4938,10 +5016,17 @@ export class BotService extends EventEmitter {
     }
     if (this.isConnectionUnavailableError(firstMessage)) {
       if (this.hasUnresolvedRelay(cycleId) || this.acceptedMessageCountByCycle.get(cycleId)) throw error;
-      this.deferOcrDispatchUntilReconnect(
-        this.activeSendTrigger === "manual" ? "manual" : "automatic",
-        cycleId
-      );
+      if (this.preparedTargetDispatchMode === "ocr") {
+        this.deferOcrDispatchUntilReconnect(
+          this.activeSendTrigger === "manual" ? "manual" : "automatic",
+          cycleId
+        );
+      } else if (this.activeSendTrigger === "automatic" && !timeline.firstRelayCalledAt && this.monitoringEnabled) {
+        this.grupoJaFechouDepoisDoInicio = true;
+        this.logger.warning("Conexão indisponível antes do envio. Códigos guardados até confirmar a abertura.");
+      } else {
+        throw error;
+      }
       if (cycleId === this.sendCycleId) this.sendCycleId += 1;
       return false;
     }
@@ -5473,15 +5558,23 @@ export class BotService extends EventEmitter {
       }
 
       let metadata = this.groupMetadataCache.get(activeGroup.jid);
+      const checkManual = reason === "timer" && this.monitoringEnabled && this.monitoringMode === "target"
+        && this.preparedTargetDispatchMode === "manual" && this.preparedMessages.length > 0;
       const shouldRefreshFullMetadata =
         forceFullWarm ||
+        (checkManual && (this.grupoJaFechouDepoisDoInicio || this.groupState === "unknown")) ||
         !metadata ||
         Date.now() - this.lastFullMetadataWarmAt >= FULL_METADATA_KEEP_ALIVE_INTERVAL_MS;
 
       if (shouldRefreshFullMetadata) {
+        const cycle = this.sendCycleId, revision = this.groupStateRevision, operation = this.monitoringOperation;
         metadata = await this.refreshGroupMetadata(activeGroup.jid);
         if (!current()) return false;
         this.lastFullMetadataWarmAt = Date.now();
+        if (checkManual && cycle === this.sendCycleId && revision === this.groupStateRevision && operation === this.monitoringOperation) {
+          this.applyManualGroupPermission(activeGroup.jid, metadata, "metadata_check", Date.now());
+          if (this.activeSendCycle) return true;
+        }
       }
       if (!current()) return false;
       if (this.criticalDispatchInProgress || this.activeSendCycle) {

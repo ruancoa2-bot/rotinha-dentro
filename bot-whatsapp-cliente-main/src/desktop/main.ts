@@ -190,7 +190,7 @@ function registerIpc() {
     return bot.getSnapshot();
   });
   ipcMain.handle("bot:manualDispatch", async () => {
-    await bot.manualDispatch();
+    if (!await bot.manualDispatch()) throw new Error("O disparo manual não foi iniciado. Confira o grupo e o último aviso na Timeline.");
     return bot.getSnapshot();
   });
   ipcMain.handle("bot:simulateTargetDispatch", async () => {
