@@ -69,7 +69,8 @@ function fixture(t, count = 1) {
 function overnight(t) {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-14T23:59:00-03:00") });
   const { bot, sock } = fixture(t);
-  bot.armedAt = bot.lastSocketActivityAt = Date.now();
+  bot.armedAt = Date.now();
+  bot.recordSocketResponse();
   bot.groupState = "closed";
   bot.trackSocketActivity(sock);
   sock.ws.isOpen = true;
@@ -107,6 +108,131 @@ test("rota de ontem permanece pronta por oito horas com tráfego saudável e sai
   sock.receipt(sock.calls[0].messageId);
   await bot.activeSendCycle;
   assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+});
+
+test("48 horas com o grupo fechado mantêm a mesma sessão e uma única saída quando abre", async t => {
+  const { bot, sock, reconnects } = overnight(t);
+  let pings = 0;
+  sock.query = async () => { pings++; return { tag: "iq" }; };
+  for (let i = 0; i < 48 * 3600 / 25; i++) {
+    t.mock.timers.tick(25_000);
+    sock.ws.emit("pong");
+    await bot.runHealthCheck();
+  }
+  assert.ok(pings > 0);
+  assert.deepEqual(reconnects, []);
+  assert.equal(bot.sock, sock);
+  assert.equal(sock.calls.length, 0);
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+  await tick();
+  assert.equal(sock.calls.length, 1);
+  sock.receipt(sock.calls[0].messageId);
+  await bot.activeSendCycle;
+  assert.equal(bot.ocrRouteSelection.dispatchState, "sent");
+});
+
+test("conexão ociosa com socket fechado recupera o vínculo sem rearmar nem enviar", async t => {
+  const { bot, sock, reconnects, check } = overnight(t);
+  delete bot.keepIdlePreparationAlive;
+  bot.startWarmKeepAlive = async () => true;
+  bot.disableMonitoring();
+  assert.ok(bot.healthCheckTimer);
+  sock.ws.isOpen = false;
+  await check();
+  await check();
+  assert.deepEqual(reconnects, [false]);
+  assert.equal(bot.monitoringEnabled, false);
+  assert.equal(bot.pendingOcrReconnectDispatch, undefined);
+  assert.equal(bot.healthCheckTimer, undefined);
+  assert.equal(sock.calls.length, 0);
+});
+
+test("tráfego de entrada não esconde falhas de ida e volta após um dia armado", async t => {
+  const { bot, sock, reconnects } = overnight(t);
+  let checks = 0;
+  sock.query = async () => { sock.ws.emit("message"); return undefined; };
+  sock.groupMetadata = async () => { checks++; throw new Error("Timed Out"); };
+  t.mock.timers.tick(24 * 3600_000);
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(reconnects, []);
+    t.mock.timers.tick(25_000);
+    sock.ws.emit("pong");
+    await bot.runHealthCheck();
+  }
+  assert.equal(checks, 2);
+  assert.deepEqual(reconnects, [false]);
+  assert.equal(bot.monitoringEnabled, true);
+  assert.equal(bot.pendingOcrReconnectDispatch.analysisId, "photo");
+  assert.equal(sock.calls.length, 0);
+});
+
+test("ping falho com grupo respondendo ou acesso negado não derruba a sessão", async t => {
+  const { bot, sock, reconnects } = overnight(t);
+  sock.query = async () => undefined;
+  let checks = 0;
+  sock.groupMetadata = async () => {
+    checks++;
+    if (checks % 2 === 0) throw new Error("not-authorized");
+    return { id: group, announce: true };
+  };
+  for (let i = 0; i < 8; i++) {
+    t.mock.timers.tick(310_000);
+    sock.ws.emit("message");
+    await bot.runHealthCheck();
+  }
+  assert.ok(checks >= 2);
+  assert.deepEqual(reconnects, []);
+  assert.equal(bot.groupCheckTimeouts, 0);
+  assert.equal(sock.calls.length, 0);
+});
+
+test("consulta atrasada do verificador não desconecta após parada, troca de socket ou resposta válida", async t => {
+  for (const event of ["stop", "replace", "response"]) {
+    await t.test(event, async t => {
+      const { bot, sock, reconnects } = overnight(t);
+      sock.query = async () => undefined;
+      bot.missedRoundTrips = 2;
+      bot.groupCheckTimeouts = bot.consecutiveHealthCheckFailures = 1;
+      let fail;
+      sock.groupMetadata = () => new Promise((_, reject) => { fail = reject; });
+      t.mock.timers.tick(24 * 3600_000);
+      sock.ws.emit("pong");
+      const pending = bot.runHealthCheck();
+      await tick();
+      if (event === "stop") bot.disableMonitoring();
+      if (event === "replace") bot.sock = transport();
+      if (event === "response") bot.recordSocketResponse();
+      fail(new Error("Timed Out"));
+      await pending;
+      assert.deepEqual(reconnects, []);
+      assert.equal(sock.calls.length, 0);
+    });
+  }
+});
+
+test("após reiniciar, histórico de tentativa incerta impede repetir a imagem e reconhece confirmação tardia", async t => {
+  const { bot, sock } = fixture(t);
+  const store = bot.routeStore;
+  const attempt = { id: "previous", ocr: { analysisId: "photo" }, confirmedCount: 0, totalCount: 1 };
+  store.create(attempt);
+  assert.equal(store.findOcrAttempt("photo"), undefined);
+  store.update("previous", { dispatchTimeline: { unconfirmedMessages: [1] } });
+  store.create({ ...attempt, id: "second" });
+  store.flush();
+  bot.routeStore = new store.constructor(store.filePath);
+  assert.equal(bot.routeStore.findOcrAttempt("photo").id, "previous");
+  bot.deferOcrDispatchUntilReconnect("automatic");
+  await bot.resumeOcrDispatchAfterReconnect();
+  assert.equal(bot.ocrRouteSelection.dispatchState, "failed");
+  assert.equal(sock.calls.length, 0);
+  bot.routeStore.update("previous", { confirmedCount: 1, dispatchTimeline: { acceptedMessages: [1] } });
+  bot.deferOcrDispatchUntilReconnect("automatic");
+  await bot.resumeOcrDispatchAfterReconnect();
+  assert.equal(bot.ocrRouteSelection.dispatchState, "accepted");
+  assert.equal(sock.calls.length, 0);
+  bot.routeStore.clear();
+  assert.equal(bot.routeStore.findOcrAttempt("photo"), undefined);
 });
 
 test("reset diário revalida o estado no worker e preserva a rota armada na virada do dia", async t => {
@@ -340,6 +466,52 @@ function armCodes(bot) {
   bot.grupoJaFechouDepoisDoInicio = true;
   bot.prepareSendPlan();
 }
+
+for (const mode of ["manual", "ocr"]) {
+  test("abertura perdida durante consulta lenta de dispositivos dispara uma vez em " + mode, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+    const { bot, sock } = fixture(t);
+    if (mode === "manual") armCodes(bot);
+    bot.groupState = "closed";
+    let closed = true, finish, lookups = 0;
+    sock.groupMetadata = async () => groupInfo(closed);
+    sock.getUSyncDevices = () => new Promise(resolve => { lookups++; finish = resolve; });
+    sock.assertSessions = async () => {};
+    const warm = bot.startWarmKeepAlive("armado");
+    await tick();
+    assert.equal(lookups, 1);
+    t.mock.timers.tick(bot.warmKeepAliveIntervalMs);
+    await tick();
+    assert.equal(sock.calls.length, 0);
+    closed = false;
+    t.mock.timers.tick(bot.warmKeepAliveIntervalMs);
+    await tick();
+    assert.equal(sock.calls.length, 1);
+    assert.equal(lookups, 1);
+    bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
+    finish([{ jid: "111:4@s.whatsapp.net" }]);
+    await warm;
+    sock.receipt(sock.calls[0].messageId);
+    await bot.activeSendCycle;
+    assert.equal(sock.calls.length, 1);
+    assert.equal(bot.getRoutes()[0].status, "sent");
+    assert.equal(bot.getRoutes()[0].dispatchTimeline.openingSignal, "metadata_check");
+    t.mock.timers.reset();
+  });
+}
+
+test("a consulta de abertura não aceita outro grupo e reutiliza a resposta válida no preparo", async t => {
+  const { bot, sock } = fixture(t);
+  bot.groupState = "closed";
+  sock.groupMetadata = async () => ({ ...groupInfo(false), id: "outra@g.us" });
+  assert.equal(await bot.dispatchPreparedOcrIfGroupOpen("automatic", { refreshState: true }), false);
+  assert.equal(bot.groupMetadataCache.has(group), false);
+  let queries = 0;
+  sock.groupMetadata = async () => { queries++; return groupInfo(true); };
+  await bot.runWarmKeepAlive("timer");
+  assert.equal(queries, 1);
+  assert.equal(sock.calls.length, 0);
+});
 
 test("códigos armados recuperam uma abertura perdida pelo timer sem esperar nova mensagem", async t => {
   const { bot, sock } = fixture(t);

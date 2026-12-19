@@ -142,5 +142,15 @@ test("OCR real lê tabelas escuras com filtros, linha única e recorte sem cabe�
     assert.equal(region.detection.code, "M-2");
     assert.equal(region.detection.paradas, 25);
     assert.equal(region.detection.pacotes, 110);
+
+    const joqueiImage = path.join(directory, "novo-joquei.png");
+    await sharp(renderTable([
+      ["F-5", "AT20261113COFPL", 10, 81, "Campos - Caju", "Novo Jockey"],
+      ["F-9", "AT20261113COFPN", 35, 99, "Campos - Penha", "Novo Jockey"],
+      cases[5]
+    ])).png().toFile(joqueiImage);
+    const joqueiOcr = await readRouteImageOcr(joqueiImage, { maxReadings: 5, fastFirst: true, preferCageCrop: false });
+    const filtered = selectPreferredNeighborhoodFromOcr(joqueiOcr, [{ bairro: "Novo Jóquei", regiao: "Campos - Penha" }]);
+    assert.deepEqual(filtered.selections.map(item => item.detection.code), ["F-9"], JSON.stringify(joqueiOcr.variants.map(item => item.text)));
   } finally { await shutdownRouteOcrEngine(); fs.rmSync(directory, { recursive: true, force: true }); }
 });

@@ -8,6 +8,9 @@ const INCIDENT_SNOOZE_DELAYS_MINUTES = [10, 5, 2];
 
 export class RouteStore {
   private routes?: RouteDispatch[];
+  // Only index existence. ACKs and late receipts can change the live route
+  // after insertion, so the decision always reads its current evidence.
+  private readonly analysisCounts = new Map<string, number>();
   private flushTimer?: NodeJS.Timeout;
   private dirty = false;
   private automaticWriteDeadline = 0;
@@ -16,6 +19,21 @@ export class RouteStore {
 
   all(): RouteDispatch[] {
     return [...this.getRoutes()];
+  }
+
+  findOcrAttempt(analysisId: string) {
+    const routes = this.getRoutes();
+    if (!this.analysisCounts.has(analysisId)) return undefined;
+    return routes.find(route => route.ocr?.analysisId === analysisId
+      && (route.confirmedCount > 0 || route.dispatchTimeline?.unconfirmedMessages?.length));
+  }
+
+  private countAnalysis(route: RouteDispatch, change: 1 | -1) {
+    const id = route.ocr?.analysisId;
+    if (!id) return;
+    const count = (this.analysisCounts.get(id) || 0) + change;
+    if (count > 0) this.analysisCounts.set(id, count);
+    else this.analysisCounts.delete(id);
   }
 
   setAnalysisPreview(analysisId: string, imagePreviewUrl: string) {
@@ -30,6 +48,7 @@ export class RouteStore {
 
   clear() {
     this.routes = [];
+    this.analysisCounts.clear();
     this.scheduleSave(0);
   }
 
@@ -46,7 +65,10 @@ export class RouteStore {
       lastReactionState: { status: "none" }
     };
 
-    this.routes = [route, ...this.getRoutes()].slice(0, MAX_ROUTES);
+    const routes = this.getRoutes();
+    routes.unshift(route);
+    this.countAnalysis(route, 1);
+    if (routes.length > MAX_ROUTES) this.countAnalysis(routes.pop()!, -1);
     this.scheduleSave();
     return route;
   }
@@ -304,7 +326,10 @@ export class RouteStore {
   }
 
   private getRoutes() {
-    if (!this.routes) this.routes = this.load();
+    if (!this.routes) {
+      this.routes = this.load();
+      for (const route of this.routes) this.countAnalysis(route, 1);
+    }
     return this.routes;
   }
 

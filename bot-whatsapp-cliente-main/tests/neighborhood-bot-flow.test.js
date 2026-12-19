@@ -342,6 +342,51 @@ test("restrição regional persiste no caminho real e na trava final antes do au
   assert.match(bot.findOcrConditionViolation([{ bairro: "Centro", regiao: "Campos - Centro", paradas: 27 }]), /máximo individual de 5/);
 });
 
+test("a leitura rápida de Centro não elimina a conferência regional de Novo Jóquei", async t => {
+  const { bot } = createBot(t);
+  bot.configStore.save({ rotasMonitoradasDetalhadas: [
+    { bairro: "Novo Joquei", regiao: "Campos - Penha" }, { bairro: "Centro" }
+  ] });
+  const calls = [];
+  mockReading(t, async (_path, options) => {
+    calls.push(options.maxReadings);
+    const source = reading([
+      "F-1 AT20261029BX01R 10 91 Campos - Caju Novo Jockey",
+      "F-2 AT20261029BX02R 22 92 Campos - Penha Novo Jockey",
+      "F-3 AT20261029BX03R 31 99 Campos - Tamandaré Centro"
+    ]);
+    // reading() spaces every token like a column. Novo and Jockey share
+    // one BAIRRO cell, with a regular word gap inside that cell.
+    for (const variant of [source, ...source.variants]) {
+      for (const row of variant.lines.slice(0, 2)) row.words.at(-1).left = row.words.at(-2).left + 108;
+    }
+    if (options.maxReadings === 1) source.variants = [source.variants[0]];
+    return source;
+  });
+  await bot.processRouteImageBatch(batch("novo-joquei-centro"), 1);
+  assert.deepEqual(calls, [1, 5]);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente F-2", "Cliente F-3"]);
+  assert.match(bot.findOcrConditionViolation([{ bairro: "Novo Jockey", regiao: "Campos - Caju" }]), /região/);
+  assert.match(bot.findOcrConditionViolation([{ bairro: "Novo Jóquei" }]), /região/);
+});
+
+test("região de Novo Jóquei não exige leitura adicional para Centro sem restrição", async t => {
+  const { bot } = createBot(t);
+  bot.configStore.save({ rotasMonitoradasDetalhadas: [
+    { bairro: "Novo Jóquei", regiao: "Campos - Penha" }, { bairro: "Centro" }
+  ] });
+  const calls = [];
+  mockReading(t, async (_path, options) => {
+    calls.push(options.maxReadings);
+    const source = reading(["J-29 AT20261029BX07R 27 99 Campos - Tamandaré Centro"]);
+    source.variants = [source.variants[0]];
+    return source;
+  });
+  await bot.processRouteImageBatch(batch("centro-somente"), 1);
+  assert.deepEqual(calls, [1]);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente J-29"]);
+});
+
 test("Centro fora da região configurada não prepara nenhuma mensagem automática", async (t) => {
   const { bot } = createBot(t);
   bot.configStore.save({ rotasMonitoradasDetalhadas: [{ cidade: "", bairro: "Centro", regiao: "Campos - Tamandaré" }] });

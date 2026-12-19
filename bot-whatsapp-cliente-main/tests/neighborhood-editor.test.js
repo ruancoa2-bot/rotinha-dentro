@@ -232,7 +232,7 @@ test("editor do target mantém códigos manuais e não aplica preferências da I
   assert.equal(editor.saved[0][9], "manual");
 });
 
-test("botão de mapa só aparece para Centro e cancelar não altera a região salva", () => {
+test("botão de mapa aparece para Centro e cancelar não altera a região salva", () => {
   const editor = renderEditor();
   assert.equal(editor.all((node) => /Editar região da preferência/.test(node.props["aria-label"] || "")).length, 0);
   editor.change(editor.find((node) => node.props["aria-label"] === "Bairro da preferência 1"), "Centro");
@@ -245,6 +245,33 @@ test("botão de mapa só aparece para Centro e cancelar não altera a região sa
   assert.equal(editor.saved[0][8][0].regiao, undefined);
 });
 
+
+for (const bairro of ["Novo Jóquei", "Novo Joquei", "NOVO JOCKEY", "Campos - Novo Jóquei"]) {
+  test("mapa permite configurar e salvar a região de " + bairro, () => {
+    const editor = renderEditor({ detectedRegions: ["Campos - Penha"] });
+    const field = label => editor.find(node => node.props["aria-label"] === label + " da preferência 1");
+    editor.change(field("Bairro"), bairro);
+    editor.click(field("Editar região"));
+    assert.equal(editor.find(node => node.props.id === "region-editor-title").props.children, "Região de " + bairro);
+    editor.change(field("Escolher região"), "Campos - Penha");
+    editor.click(editor.find(node => node.type === "button" && node.props.children === "Aplicar região"));
+    editor.submit();
+    assert.equal(editor.saved[0][8][0].regiao, "Campos - Penha");
+    assert.equal(editor.saved[0][8][0].bairro, bairro);
+  });
+}
+
+test("ao trocar Centro por Novo Jóquei o editor não herda a região anterior", () => {
+  const editor = renderEditor({ detectedRegions: ["Campos - Tamandaré"] });
+  const field = label => editor.find(node => node.props["aria-label"] === label + " da preferência 1");
+  editor.change(field("Bairro"), "Centro");
+  editor.click(field("Editar região"));
+  editor.change(field("Escolher região"), "Campos - Tamandaré");
+  editor.click(editor.find(node => node.type === "button" && node.props.children === "Aplicar região"));
+  editor.change(field("Bairro"), "Novo Jóquei");
+  editor.submit();
+  assert.equal(editor.saved[0][8][0].regiao, undefined);
+});
 
 test("editor permite configurar a regiao do Parque Leopoldina", () => {
   const editor = renderEditor();

@@ -2,7 +2,7 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, MapPin, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import { BotConfig, BotGroup, MonitoredRoute } from "../../../shared/types";
-import { supportsNeighborhoodRegion } from "../../../shared/neighborhoodRegion";
+import { normalizeNeighborhoodIdentity, supportsNeighborhoodRegion } from "../../../shared/neighborhoodRegion";
 import { uiText } from "../uiText";
 import { getEnabledNeighborhoodPreferences, getNeighborhoodPreferences, moveNeighborhoodPreference as moveRoute, neighborhoodPreferenceLabel, normalizeNeighborhoodPreferences as normalizeMonitoredRoutes } from "../neighborhoodPreferences";
 
@@ -109,7 +109,7 @@ export function GroupMessageCard({ kind, targetMode = "manual", config, groups, 
     const choices = new Map<string, string>();
     for (const value of [...(config.rotasMonitoradasDetalhadas || []).map((route) => route.regiao || ""), ...detectedRegions]) {
       const region = value.trim().replace(/\s+/g, " ");
-      const key = region.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      const key = normalizeNeighborhoodIdentity(region);
       if (key && !choices.has(key)) choices.set(key, region);
     }
     return [...choices.values()].sort((left, right) => left.localeCompare(right, "pt-BR"));
@@ -399,6 +399,9 @@ export function GroupMessageCard({ kind, targetMode = "manual", config, groups, 
                   onChange={(event) => {
                     const nextRoutes = [...monitoredRoutes];
                     nextRoutes[index] = { ...route, bairro: event.target.value };
+                    if (normalizeNeighborhoodIdentity(route.bairro) !== normalizeNeighborhoodIdentity(event.target.value)) {
+                      delete nextRoutes[index].regiao;
+                    }
                     setMonitoredRoutes(nextRoutes);
                   }}
                   placeholder="Bairro: Parque Penha"

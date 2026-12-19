@@ -1,7 +1,8 @@
 import type { MonitoredRoute } from "../shared/types";
 import type { DetectedRouteCode, OcrLine, RouteOcrResult } from "./ocr";
 import { getCageLetterEvidence, extractStandaloneGaiolaCode } from "./ocr";
-import { supportsNeighborhoodRegion } from "../shared/neighborhoodRegion";
+import { normalizeNeighborhoodIdentity, supportsNeighborhoodRegion } from "../shared/neighborhoodRegion";
+export { normalizeNeighborhoodIdentity } from "../shared/neighborhoodRegion";
 
 export type NeighborhoodSelection = {
   status: "selected" | "no-match" | "unsafe" | "unconfigured";
@@ -88,11 +89,6 @@ export function findManualRouteCandidatesFromOcr(ocr: RouteOcrResult): DetectedR
     const { variant: _variant, ...candidate } = best;
     return { ...candidate, evidenceCount: new Set(matches.map((match) => match.variant)).size };
   }).sort((left, right) => right.evidenceCount - left.evidenceCount || right.confidence - left.confidence);
-}
-
-export function normalizeNeighborhoodIdentity(value: string) {
-  return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
 export function normalizeRegionIdentity(value: string) {

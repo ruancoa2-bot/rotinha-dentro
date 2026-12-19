@@ -1,9 +1,5 @@
 import { BotConfig, MonitoredRoute } from "../../shared/types";
-import { supportsNeighborhoodRegion } from "../../shared/neighborhoodRegion";
-
-function preferenceKey(value: string) {
-  return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("pt-BR");
-}
+import { normalizeNeighborhoodIdentity as preferenceKey, supportsNeighborhoodRegion } from "../../shared/neighborhoodRegion";
 
 /** Preserve order and distinguish equal neighborhood names with different region restrictions. */
 export function normalizeNeighborhoodPreferences(routes: MonitoredRoute[]): MonitoredRoute[] {

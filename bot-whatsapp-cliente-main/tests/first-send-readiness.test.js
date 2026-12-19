@@ -47,7 +47,8 @@ test("presença lenta não segura a preparação das chaves nem o gatilho de abe
   require("./helpers/whatsapp-ack").acknowledgeRelays(bot.sock);
   const warming = bot.runWarmKeepAlive("armado").then(result => { completed = true; return result; });
   await tick();
-  assert.equal(prepared, true); assert.equal(completed, false);
+  assert.equal(prepared, true); assert.equal(completed, true);
+  assert.equal(bot.getCurrentInternalWarmState(), "ready");
   bot.handleGroupsUpdate([{ id: group, announce: false }], bot.activeConnectionId);
   assert.equal(sends, 1);
   presence.resolve(); await warming;
@@ -159,6 +160,49 @@ test("conexão nova aquece sessões sem esperar descoberta pendente da conexão 
   devices.resolve([{ jid: "123:1@s.whatsapp.net" }]);
   assert.equal(await old, false); assert.equal(oldAssertions, 0);
   assert.deepEqual(bot.warmedGroupDeviceJids, ["123:2@s.whatsapp.net"]);
+});
+
+test("renova aparelhos antes de vencer o cache mesmo com sessões recentes e sem enviar", async t => {
+  const bot = fixture(t), caches = [], checks = [];
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const metadata = { id: group, participants: [{ id: "123@s.whatsapp.net" }] };
+  bot.sock.getUSyncDevices = async (_, useCache) => {
+    caches.push(useCache);
+    return [{ jid: caches.length < 3 ? "123:1@s.whatsapp.net" : "123:2@s.whatsapp.net" }];
+  };
+  bot.sock.assertSessions = async (devices, force) => { checks.push({ devices, force }); };
+  assert.equal(await bot.prewarmGroupCrypto(metadata, true), true);
+  t.mock.timers.tick(240_000);
+  bot.lastGroupCryptoWarmAt = 0;
+  assert.equal(await bot.prewarmGroupCrypto(metadata), true);
+  t.mock.timers.tick(30_000);
+  assert.equal(await bot.prewarmGroupCrypto(metadata), true);
+  assert.deepEqual(caches, [false, true, false]);
+  assert.deepEqual(checks[2], { devices: ["123:2@s.whatsapp.net"], force: false });
+  assert.deepEqual(bot.warmedGroupDeviceJids, checks[2].devices);
+  assert.equal(await bot.prewarmGroupCrypto(metadata), true);
+  assert.equal(checks.length, 3);
+});
+
+test("consulta de aparelhos travada expira e o resultado atrasado não substitui a nova lista", async t => {
+  const bot = fixture(t), old = deferred();
+  const metadata = { id: group, participants: [{ id: "123@s.whatsapp.net" }] };
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  bot.sock.getUSyncDevices = () => old.promise;
+  bot.sock.assertSessions = async () => {};
+  const warm = bot.prewarmGroupCrypto(metadata, true);
+  t.mock.timers.tick(15_001);
+  assert.equal(await warm, false);
+  assert.equal(bot.groupCryptoWarmInFlight, undefined);
+  bot.sock.getUSyncDevices = async () => [];
+  assert.equal(await bot.prewarmGroupCrypto(metadata), false);
+  assert.equal(bot.lastGroupCryptoWarmAt, 0);
+  bot.sock.getUSyncDevices = async () => [{ jid: "123:2@s.whatsapp.net" }];
+  assert.equal(await bot.prewarmGroupCrypto(metadata), true);
+  old.resolve([{ jid: "123:1@s.whatsapp.net" }]);
+  await tick();
+  assert.deepEqual(bot.warmedGroupDeviceJids, ["123:2@s.whatsapp.net"]);
+  t.mock.timers.reset();
 });
 
 test("passive probe recovery never closes an open socket", async t => {

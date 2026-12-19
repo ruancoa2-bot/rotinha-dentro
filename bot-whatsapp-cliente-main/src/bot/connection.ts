@@ -11,7 +11,7 @@ import { BotLogger } from "./logger";
 import { type RouteOcrResult, DetectedRouteCode, extractNeighborhoodAfterCity, findAllGaiolaCodesFromOcr, findAllPlannedAtCodesFromOcr, findNeighborhoodInOcrLine, isSafeAutomaticGaiolaDetection, reconcileGaiolaDetectionsWithRomaneio } from "./ocr";
 import { readRouteImageOcrWithoutBlockingSocket, warmupIsolatedOcrWorker } from "./ocrIsolated";
 import { canonicalConfiguredNeighborhood, findManualRouteCandidatesFromOcr, normalizeRegionIdentity, selectPreferredNeighborhoodFromOcr } from "./ocrNeighborhoodSelection";
-import { supportsNeighborhoodRegion } from "../shared/neighborhoodRegion";
+import { normalizeNeighborhoodIdentity, supportsNeighborhoodRegion } from "../shared/neighborhoodRegion";
 import { createWhatsAppVersionResolver, type ResolvedWhatsAppVersion } from "./versionLookup";
 import { DispatchQueueStore } from "./dispatchQueue";
 import { OcrAnalysisHistoryStore } from "./ocrAnalysisHistoryStore";
@@ -51,6 +51,9 @@ let makeCacheableSignalKeyStore: any;
 let BufferJSON: any;
 let proto: any;
 let baileysLoadPromise: Promise<void> | undefined;
+// Refresh before the SDK's five-minute default expires. Never make this
+// foreground work for the first message, or poll faster on a malformed TTL.
+let deviceListRefreshMs = 270_000;
 
 function loadBaileys(): Promise<void> {
   if (baileysLoadPromise) return baileysLoadPromise;
@@ -58,6 +61,8 @@ function loadBaileys(): Promise<void> {
   baileysLoadPromise = (async () => {
     const importModule = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<any>;
     const baileys = await importModule("@whiskeysockets/baileys");
+    const devicesTtl = Number(baileys.DEFAULT_CACHE_TTLS?.USER_DEVICES);
+    if (Number.isFinite(devicesTtl) && devicesTtl >= 90) deviceListRefreshMs = devicesTtl * 1000 - 30_000;
     makeWASocket = baileys.default || baileys;
     DisconnectReason = baileys.DisconnectReason;
     // Baileys has renamed this helper across releases. Prefer the official
@@ -151,6 +156,7 @@ const RECONNECT_DELAY_MS = 5000;
 const MAX_RECONNECT_DELAY_MS = 300000;
 const HEALTH_CHECK_INTERVAL_MS = 25000;
 const SOCKET_STALL_MS = 3 * HEALTH_CHECK_INTERVAL_MS;
+const MAX_UNVERIFIED_CONNECTION_MS = 5 * 60_000;
 const SOCKET_RECOVERY_COOLDOWN_MS = 5 * 60_000;
 const DEFAULT_KEEP_ALIVE_INTERVAL_MS = 300000;
 const RACE_KEEP_ALIVE_INTERVAL_MS = HIGH_PERFORMANCE_PROFILE ? 5000 : 10000;
@@ -371,6 +377,8 @@ export class BotService extends EventEmitter {
   private consecutiveHealthCheckFailures = 0;
   private lastFullMetadataWarmAt = 0;
   private lastGroupCryptoWarmAt = 0;
+  private lastDeviceListRefreshAt = 0;
+  private nextDeviceAttemptAt = 0;
   private lastGroupCryptoWarmDurationMs = 0;
   private warmedGroupDeviceCount = 0;
   private warmedGroupParticipantSignature = "";
@@ -383,6 +391,9 @@ export class BotService extends EventEmitter {
   private readonly metadataRequests = new Map<string, { socket: any; generation: number; promise: Promise<any> }>();
   private socketProbe?: { socket: any; promise: Promise<void> };
   private lastSocketActivityAt = 0;
+  private lastVerifiedRoundTripAt = 0;
+  private missedRoundTrips = 0;
+  private groupCheckTimeouts = 0;
   private socketProbeFailures = 0;
   private lastSocketAlertAt = 0;
   private lastSocketRecoveryAt = 0;
@@ -475,7 +486,7 @@ export class BotService extends EventEmitter {
         authBackend: this.authBackend,
         socketRttMs: this.lastSocketRttMs,
         socketIdleMs: this.lastSocketActivityAt ? Math.max(0, Date.now() - this.lastSocketActivityAt) : undefined,
-        socketProbeFailures: this.socketProbeFailures,
+        socketProbeFailures: this.missedRoundTrips,
         socketRecoveryCount: this.socketRecoveryCount,
         activeQueue: Math.max(this.performanceMetrics.activeQueue, this.dispatchQueueStore.pending().length),
         dispatchPriority: this.getDispatchPriorityProfile(),
@@ -692,7 +703,7 @@ export class BotService extends EventEmitter {
       senderKeyCacheHits: 0,
       senderKeyCacheMisses: 0,
       socketIdleMs: this.lastSocketActivityAt ? Math.max(0, sendStartedAt - this.lastSocketActivityAt) : undefined,
-      socketProbeFailures: this.socketProbeFailures,
+      socketProbeFailures: this.missedRoundTrips,
       socketRecoveryCount: this.socketRecoveryCount,
       events: [
         {
@@ -2198,12 +2209,10 @@ export class BotService extends EventEmitter {
       this.authWasRegistered = true;
       this.unknownDisconnects = 0;
       this.reconnectAttempts = 0;
-      this.consecutiveHealthCheckFailures = 0;
-      this.lastSocketActivityAt = Date.now();
-      this.socketProbeFailures = 0;
+      this.recordSocketResponse();
       this.clearQrCode(false);
       this.setStatus("connected");
-      if (this.monitoringEnabled) this.startHealthCheck();
+      this.startHealthCheck();
       this.addStatusEvent("connected", "WhatsApp conectado.");
       this.logger.success("WhatsApp conectado.");
       if (this.selectedWhatsAppVersion) {
@@ -2747,6 +2756,8 @@ export class BotService extends EventEmitter {
 
     this.groupMetadataCache.delete(groupJid);
     this.warmedGroupParticipantSignature = "";
+    this.lastDeviceListRefreshAt = 0;
+    this.nextDeviceAttemptAt = 0;
     this.lastGroupCryptoWarmAt = 0;
     this.warmedGroupDeviceCount = 0;
     this.warmedGroupDeviceJids = [];
@@ -3199,11 +3210,21 @@ export class BotService extends EventEmitter {
         && selectedMetrics.some(({ paradas }) => paradas === undefined);
       const mixedPackages = selectedMetrics.some(({ pacotes }) => pacotes !== undefined)
         && selectedMetrics.some(({ pacotes }) => pacotes === undefined);
-      const configuredRegionNeedsConfirmation = preferences.some((preference) => supportsNeighborhoodRegion(preference.bairro) && preference.regiao)
-        && !decision.detections.some((candidate) => supportsNeighborhoodRegion(candidate.bairro || "") && candidate.safeForAutomatic)
-        && findManualRouteCandidatesFromOcr(initial).some((candidate) => supportsNeighborhoodRegion(candidate.bairro || ""));
-      if (decision.status === "selected" && decision.detection && !mixedStops && !mixedPackages && !configuredRegionNeedsConfirmation) {
-        return { ocr: initial, decision };
+      if (decision.status === "selected" && decision.detection && !mixedStops && !mixedPackages) {
+        // A confirmed Centro must not suppress the second reading of Novo Jóquei.
+        // Skip unrelated neighborhoods, including ones with no region selected.
+        const regionPending = new Set(preferences
+          .filter(item => item.regiao && supportsNeighborhoodRegion(item.bairro))
+          .map(item => normalizeNeighborhoodIdentity(canonicalConfiguredNeighborhood(item.bairro))));
+        if (regionPending.size) {
+          for (const candidate of decision.detections) {
+            if (candidate.safeForAutomatic) regionPending.delete(normalizeNeighborhoodIdentity(candidate.bairro || ""));
+          }
+        }
+        if (!regionPending.size || !findManualRouteCandidatesFromOcr(initial).some(candidate =>
+          regionPending.has(normalizeNeighborhoodIdentity(canonicalConfiguredNeighborhood(candidate.bairro || ""))))) {
+          return { ocr: initial, decision };
+        }
       }
     }
 
@@ -3543,9 +3564,10 @@ export class BotService extends EventEmitter {
     }
     if (this.ocrRouteSelection.dispatchState === "sending" && this.activeSendCycle) return false;
     const analysisId = this.lastOcrInsight?.analysisId;
+    const operation = this.monitoringOperation;
     const socket = this.sock;
     const connectionId = this.activeConnectionId;
-    const stillCurrent = () => this.monitoringEnabled && this.preparedTargetDispatchMode === "ocr"
+    const stillCurrent = () => operation === this.monitoringOperation && this.monitoringEnabled && this.preparedTargetDispatchMode === "ocr"
       && !this.hasQueuedRouteImageWork()
       && this.pendingOcrMessages.length > 0 && this.lastOcrInsight?.analysisId === analysisId
       && this.getActiveMonitoringGroup().jid === activeGroup.jid;
@@ -3570,10 +3592,7 @@ export class BotService extends EventEmitter {
       }
     }
 
-    const previousDispatch = analysisId
-      ? this.routeStore.all().find((route) => route.ocr?.analysisId === analysisId
-        && (route.confirmedCount > 0 || route.dispatchTimeline?.unconfirmedMessages?.length))
-      : undefined;
+    const previousDispatch = analysisId ? this.routeStore.findOcrAttempt(analysisId) : undefined;
     if (previousDispatch) {
       this.pendingOcrReconnectDispatch = undefined;
       this.showOcrDispatchResult(previousDispatch.confirmedCount, previousDispatch.totalCount, previousDispatch.dispatchTimeline);
@@ -3735,12 +3754,13 @@ export class BotService extends EventEmitter {
       return true;
     }
 
-    const previousAccepted = recovery.analysisId
-      ? this.routeStore.all().some((route) => route.ocr?.analysisId === recovery.analysisId && route.confirmedCount > 0)
-      : false;
-    if (previousAccepted) {
+    const previousAttempt = recovery.analysisId ? this.routeStore.findOcrAttempt(recovery.analysisId) : undefined;
+    if (previousAttempt) {
       this.pendingOcrReconnectDispatch = undefined;
-      this.logger.success("[ROMANEIO] O WhatsApp confirmou a mensagem anterior; não foi necessário reenviar após reconectar.");
+      this.showOcrDispatchResult(previousAttempt.confirmedCount, previousAttempt.totalCount, previousAttempt.dispatchTimeline);
+      if (previousAttempt.confirmedCount) this.logger.success("[ROMANEIO] O WhatsApp confirmou a mensagem anterior. Reenvio cancelado.");
+      else this.logger.warning("[ROMANEIO] A tentativa anterior ficou sem confirmação. Confira o grupo antes de reenviar.");
+      this.emitSnapshot();
       return true;
     }
 
@@ -3786,10 +3806,9 @@ export class BotService extends EventEmitter {
   private findOcrConditionViolation(options: OcrRouteOption[], config = this.configStore.load()) {
     const preferences = (config.rotasMonitoradasDetalhadas || []).filter((preference) => preference.enabled !== false);
     for (const option of options) {
+      const neighborhood = normalizeNeighborhoodIdentity(canonicalConfiguredNeighborhood(option.bairro));
       const sameNeighborhood = preferences.filter((candidate) =>
-        normalizarTexto(canonicalConfiguredNeighborhood(candidate.bairro)) ===
-          normalizarTexto(canonicalConfiguredNeighborhood(option.bairro))
-      );
+        normalizeNeighborhoodIdentity(canonicalConfiguredNeighborhood(candidate.bairro)) === neighborhood);
       const compatible = sameNeighborhood.filter((candidate) => !supportsNeighborhoodRegion(candidate.bairro) || !candidate.regiao || option.regiao
         && normalizeRegionIdentity(candidate.regiao) === normalizeRegionIdentity(option.regiao));
       if (sameNeighborhood.length && !compatible.length) {
@@ -5207,6 +5226,7 @@ export class BotService extends EventEmitter {
     if (accepted.includes(number) && (!delivered || receipts.includes(number))) return;
     const now = Date.now();
     if (!accepted.includes(number)) {
+      this.recordSocketResponse();
       accepted.push(number);
       timeline.unconfirmedMessages = timeline.unconfirmedMessages?.filter((value) => value !== number);
       if (!timeline.firstAckAt) {
@@ -5460,6 +5480,7 @@ export class BotService extends EventEmitter {
     this.healthCheckTimer = setInterval(() => {
       void this.runHealthCheck().catch(error => this.logger.warning(`[WhatsApp] Falha ao verificar a conexão. ${this.getErrorMessage(error)}`));
     }, HEALTH_CHECK_INTERVAL_MS);
+    this.healthCheckTimer.unref?.();
   }
 
   private startWarmKeepAlive(reason: "armado" | "reconexão" | "timer" = "armado") {
@@ -5469,6 +5490,12 @@ export class BotService extends EventEmitter {
     const intervalMs = this.getWarmKeepAliveIntervalMs(config);
     this.warmKeepAliveIntervalMs = intervalMs;
     this.warmKeepAliveTimer = setInterval(() => {
+      const warm = this.warmKeepAliveRun;
+      if (warm && warm.socket === this.sock && warm.generation === this.warmGeneration && warm.group === this.preparedTargetJid) {
+        void this.checkOpeningDuringWarmup(warm.group).catch(error =>
+          this.logger.warning(`Não foi possível conferir a abertura durante a preparação. ${this.getErrorMessage(error)}`));
+        return;
+      }
       void this.runWarmKeepAlive("timer");
     }, intervalMs);
     this.warmKeepAliveTimer.unref?.();
@@ -5476,6 +5503,24 @@ export class BotService extends EventEmitter {
     const initialWarmup = this.runWarmKeepAlive(reason, config);
     void initialWarmup.catch(() => undefined);
     return initialWarmup;
+  }
+
+  // A device lookup may outlast the next timer. Only recheck permissions,
+  // without starting another warmup or racing an existing metadata request.
+  private async checkOpeningDuringWarmup(group: string) {
+    if (!group || this.metadataRequests.has(group) || this.stopping || this.status !== "connected"
+      || !this.monitoringEnabled || this.monitoringMode !== "target" || this.sock?.ws?.isOpen === false
+      || this.criticalDispatchInProgress || this.activeSendCycle || Date.now() - this.lastOpeningSignalAt < 3_000
+      || this.processingImageIds.size || this.ocrRouteSelection.status === "analyzing"
+      || group !== this.getActiveMonitoringGroup().jid) return;
+
+    if (this.preparedTargetDispatchMode === "ocr") {
+      if (this.ocrRouteSelection.status === "confirmed" && this.ocrRouteSelection.dispatchState === "waiting") {
+        await this.dispatchPreparedOcrIfGroupOpen(this.pendingOcrDispatchTrigger, { openingSignal: "metadata_check", refreshState: true });
+      }
+    } else if (this.grupoJaFechouDepoisDoInicio && this.preparedMessages.length) {
+      await this.checkManualGroupNotice(group, "metadata_check", Date.now());
+    }
   }
 
   private getDispatchRaceEventKey() {
@@ -5585,9 +5630,9 @@ export class BotService extends EventEmitter {
       const shouldWarmActiveChat =
         forceFullWarm ||
         Date.now() - this.lastActiveChatWarmAt >= ACTIVE_CHAT_KEEP_ALIVE_INTERVAL_MS;
-      const shouldWarmCrypto =
-        forceFullWarm ||
+      const cryptoDue = this.deviceListRefreshDue() ||
         Date.now() - this.lastGroupCryptoWarmAt >= CRYPTO_SESSION_KEEP_ALIVE_INTERVAL_MS;
+      const shouldWarmCrypto = forceFullWarm || (cryptoDue && Date.now() >= this.nextDeviceAttemptAt);
       const shouldWarmSenderKey =
         forceFullWarm ||
         Date.now() - this.lastSenderKeyWarmAt >= SENDER_KEY_KEEP_ALIVE_INTERVAL_MS;
@@ -5597,21 +5642,14 @@ export class BotService extends EventEmitter {
       const cryptoSupported =
         typeof this.sock.getUSyncDevices === "function" &&
         typeof this.sock.assertSessions === "function";
-      let cryptoReady =
-        !cryptoSupported ||
-        (
-          this.lastGroupCryptoWarmAt > 0 &&
-          Date.now() - this.lastGroupCryptoWarmAt < CRYPTO_SESSION_KEEP_ALIVE_INTERVAL_MS
-        );
+      let cryptoReady = !cryptoSupported || (this.lastGroupCryptoWarmAt > 0 && !cryptoDue);
       let senderKeyReady =
         this.lastSenderKeyWarmAt > 0 &&
         Date.now() - this.lastSenderKeyWarmAt < SENDER_KEY_KEEP_ALIVE_INTERVAL_MS;
       const warmJobs: Promise<unknown>[] = [];
-      let activeChatWarm: Promise<void> | undefined;
       if (shouldWarmActiveChat) {
-        // Presence is secondary. Its response can take 2.5 seconds and must
-        // never hold up local sender-key preparation for the first route.
-        activeChatWarm = this.prewarmActiveChat(activeGroup.jid).then(() => {
+        // Presence is optional. It must not delay readiness or a manual send.
+        void this.prewarmActiveChat(activeGroup.jid).then(() => {
           if (current()) this.lastActiveChatWarmAt = Date.now();
         }).catch(() => undefined);
       }
@@ -5626,7 +5664,8 @@ export class BotService extends EventEmitter {
         }));
       }
       if (shouldMeasureSocketRtt) void this.measureSocketRtt();
-      if (!warmJobs.length && !activeChatWarm) {
+      if (!warmJobs.length && !shouldWarmActiveChat) {
+        if (!cryptoReady) return false;
         await this.prepareSenderKeyFanout(activeGroup.jid, metadata);
         return current() && this.getCurrentInternalWarmState() === "ready";
       }
@@ -5636,7 +5675,6 @@ export class BotService extends EventEmitter {
       if (cryptoReady && senderKeyReady && !this.criticalDispatchInProgress && !this.activeSendCycle) {
         await this.prepareSenderKeyFanout(activeGroup.jid, metadata);
       }
-      if (activeChatWarm) await activeChatWarm;
       if (!current()) return false;
 
       if (this.criticalDispatchInProgress || this.activeSendCycle || !cryptoReady || !senderKeyReady) {
@@ -5689,6 +5727,7 @@ export class BotService extends EventEmitter {
 
   private keepIdlePreparationAlive() {
     if (this.status !== "connected" || !this.sock || this.stopping) return;
+    this.startHealthCheck();
     // Keep sessions fresh after a pause/finished route without arming the bot
     // again or publishing a chat message. Disconnect/financial block still
     // closes the socket and clears this timer through stop().
@@ -5706,6 +5745,8 @@ export class BotService extends EventEmitter {
     this.lastActiveChatWarmAt = 0;
     this.lastFullMetadataWarmAt = 0;
     this.warmedGroupParticipantSignature = "";
+    this.lastDeviceListRefreshAt = 0;
+    this.nextDeviceAttemptAt = 0;
     this.lastGroupCryptoWarmAt = 0;
     this.lastGroupCryptoWarmDurationMs = 0;
     this.warmedGroupDeviceCount = 0;
@@ -5738,41 +5779,59 @@ export class BotService extends EventEmitter {
     return hour * 60 + minute;
   }
 
+  private async checkSocketResponse(socket: any, current: () => boolean) {
+    if (socket.ws?.isOpen === false) throw new Error("WebSocket do WhatsApp não está aberto.");
+    // Frames and pongs prove the receive path only. Let normal background
+    // queries verify the return path first, even on a very busy group.
+    const silent = () => this.lastSocketActivityAt > 0 && Date.now() - this.lastSocketActivityAt >= HEALTH_CHECK_INTERVAL_MS;
+    const unverifiedMs = Date.now() - this.lastVerifiedRoundTripAt;
+    const overdue = this.lastVerifiedRoundTripAt > 0 && (unverifiedMs > MAX_UNVERIFIED_CONNECTION_MS
+      || (this.missedRoundTrips > 0 && unverifiedMs >= SOCKET_STALL_MS));
+    if (!silent() && !overdue) return;
+
+    await this.measureSocketRtt();
+    if (!current()) return;
+    if (this.socketProbeFailures > 0 && silent()) throw new Error("WhatsApp sem resposta à verificação de conexão.");
+    if (this.missedRoundTrips < 2 || Date.now() - this.lastVerifiedRoundTripAt < SOCKET_STALL_MS) return;
+
+    const group = this.getActiveMonitoringGroup().jid;
+    if (!group || typeof socket.groupMetadata !== "function") return;
+    try {
+      await this.refreshGroupMetadata(group);
+    } catch (error) {
+      if (!current() || !this.missedRoundTrips || group !== this.getActiveMonitoringGroup().jid) return;
+      // A permission or membership error is a response, not a dead link.
+      if (/tempo esgotado|timed?\s*out|etimedout/i.test(this.getErrorMessage(error))) {
+        this.groupCheckTimeouts++;
+        throw new Error("WhatsApp recebe dados, mas não responde ao ping nem à consulta do grupo.");
+      }
+    }
+    if (current()) this.groupCheckTimeouts = 0;
+  }
+
   private async runHealthCheck() {
-    if (!this.monitoringEnabled || this.status !== "connected" || !this.sock) return;
+    if (this.stopping || this.status !== "connected" || !this.sock) return;
     if (this.criticalDispatchInProgress || this.activeSendCycle) return;
     const socket = this.sock;
     const connectionId = this.activeConnectionId;
+    const operation = this.monitoringOperation, armed = this.monitoringEnabled;
     const current = () => socket === this.sock && connectionId === this.activeConnectionId && !this.stopping
-      && this.monitoringEnabled && this.status === "connected" && !this.criticalDispatchInProgress && !this.activeSendCycle;
+      && operation === this.monitoringOperation && armed === this.monitoringEnabled
+      && this.status === "connected" && !this.criticalDispatchInProgress && !this.activeSendCycle;
 
     try {
       this.performanceMetrics.eventLoopLagMs = await this.measureEventLoopLag();
       if (!current()) return;
-      if (this.monitoringMode === "target") {
-        if (socket.ws?.isOpen === false) {
-          throw new Error("WebSocket do WhatsApp não está aberto.");
-        }
-        // Independent of group warmup, which can itself be waiting for a reply.
-        // Normal inbound traffic already proves the connection is alive.
-        if (this.lastSocketActivityAt && Date.now() - this.lastSocketActivityAt >= HEALTH_CHECK_INTERVAL_MS) {
-          await this.measureSocketRtt();
-          if (!current()) return;
-          if (this.socketProbeFailures > 0 && Date.now() - this.lastSocketActivityAt >= HEALTH_CHECK_INTERVAL_MS) {
-            throw new Error("WhatsApp sem resposta à verificação de conexão.");
-          }
-        }
-      } else {
-        await this.prewarmConnection();
-      }
+      if (armed && this.monitoringMode === "test") await this.prewarmConnection();
+      else await this.checkSocketResponse(socket, current);
       if (current()) this.consecutiveHealthCheckFailures = 0;
     } catch (error) {
       if (!current()) return;
       this.consecutiveHealthCheckFailures += 1;
       const detail = this.getErrorMessage(error);
-      if (this.shouldRecoverArmedSocket(socket)) {
+      if (this.shouldRecoverSocket(socket)) {
         this.lastSocketRecoveryAt = Date.now();
-        this.logger.warning(`[WhatsApp] ${detail} Reconectando com a sessão salva e mantendo o bot armado.`);
+        this.logger.warning(`[WhatsApp] ${detail} Reconectando com a sessão salva${armed ? " e mantendo o bot armado" : ""}.`);
         // Use the normal transport-loss flow. stop/restart would clear pending
         // pictures and routes. Never log out or clear credentials here.
         await this.handleConnectionUpdate({
@@ -5787,16 +5846,18 @@ export class BotService extends EventEmitter {
     }
   }
 
-  private shouldRecoverArmedSocket(socket: any) {
+  private shouldRecoverSocket(socket: any) {
     const now = Date.now();
-    if (process.env.BOT_SOCKET_WATCHDOG === "false" || this.monitoringMode !== "target"
+    if (process.env.BOT_SOCKET_WATCHDOG === "false" || (this.monitoringEnabled && this.monitoringMode !== "target")
       || this.consecutiveHealthCheckFailures < 2 || this.criticalDispatchInProgress || this.activeSendCycle
       || this.routeImageBatchProcessing || now - this.lastOpeningSignalAt < 15_000
       || (this.lastSocketRecoveryAt && now - this.lastSocketRecoveryAt < SOCKET_RECOVERY_COOLDOWN_MS)) return false;
     // A missing close notification can leave queued photos waiting forever.
     if (socket.ws?.isOpen === false) return true;
-    return Boolean(this.lastSocketActivityAt && now - this.lastSocketActivityAt >= SOCKET_STALL_MS
-      && this.socketProbeFailures >= 3 && !this.processingImageIds.size && this.ocrRouteSelection.status !== "analyzing");
+    if (this.processingImageIds.size || this.ocrRouteSelection.status === "analyzing") return false;
+    const silent = this.lastSocketActivityAt && now - this.lastSocketActivityAt >= SOCKET_STALL_MS && this.socketProbeFailures >= 3;
+    const oneWay = this.groupCheckTimeouts >= 2 && this.missedRoundTrips >= 3 && now - this.lastVerifiedRoundTripAt >= SOCKET_STALL_MS;
+    return Boolean(silent || oneWay);
   }
 
   private measureEventLoopLag() {
@@ -5898,6 +5959,11 @@ export class BotService extends EventEmitter {
     return this.criticalDispatchInProgress;
   }
 
+  private deviceListRefreshDue() {
+    return this.monitoringEnabled && this.monitoringMode === "target" && this.lastDeviceListRefreshAt > 0
+      && Date.now() - this.lastDeviceListRefreshAt >= deviceListRefreshMs;
+  }
+
   private async prewarmGroupCrypto(metadata: any, force = false) {
     if (!this.sock || !metadata?.id || !Array.isArray(metadata.participants)) return false;
     if (typeof this.sock.getUSyncDevices !== "function" || typeof this.sock.assertSessions !== "function") return false;
@@ -5909,9 +5975,11 @@ export class BotService extends EventEmitter {
     if (!participantJids.length) return false;
 
     const signature = `${metadata.id}::${participantJids.join("|")}`;
+    const refreshDevices = force || this.deviceListRefreshDue()
+      || Boolean(this.warmedGroupParticipantSignature && this.warmedGroupParticipantSignature !== signature);
     const isFresh = signature === this.warmedGroupParticipantSignature &&
       Date.now() - this.lastGroupCryptoWarmAt < CRYPTO_SESSION_KEEP_ALIVE_INTERVAL_MS;
-    if (!force && isFresh) return true;
+    if (!refreshDevices && isFresh) return true;
     const socket = this.sock;
     const generation = this.warmGeneration;
     const existing = this.groupCryptoWarmInFlight;
@@ -5921,9 +5989,9 @@ export class BotService extends EventEmitter {
     const startedAt = Date.now();
     const warmPromise = (async () => {
       try {
-        // Ao armar/reconectar, consulte uma lista realmente fresca. Nos ciclos
-        // periódicos, use o cache do Baileys para não criar tráfego desnecessário.
-        const devices = await socket.getUSyncDevices(participantJids, !force, false);
+        // A lista de aparelhos pode mudar sem mudança de membros no grupo.
+        const devices = await this.withTimeout<any[]>(socket.getUSyncDevices(participantJids, !refreshDevices, false),
+          SOCKET_QUERY_TIMEOUT_MS, "Tempo esgotado ao consultar os dispositivos do grupo.");
         if (!current()) return false;
         // Opening may arrive while device discovery awaits the network. Let
         // the real relay own session preparation instead of starting a rival.
@@ -5931,11 +5999,14 @@ export class BotService extends EventEmitter {
         const deviceJids = (devices || [])
           .map((device: any) => String(device?.jid || ""))
           .filter(Boolean);
-        if (deviceJids.length) await socket.assertSessions(deviceJids, false);
-        if (!current()) return false;
+        if (!deviceJids.length) throw new Error("Lista de dispositivos vazia.");
+        await this.withTimeout(socket.assertSessions(deviceJids, false), SOCKET_QUERY_TIMEOUT_MS, "Tempo esgotado ao verificar os dispositivos.");
+        if (!current() || this.criticalDispatchInProgress || this.activeSendCycle) return false;
         this.warmedGroupDeviceJids = deviceJids;
         this.warmedGroupParticipantSignature = signature;
         this.lastGroupCryptoWarmAt = Date.now();
+        if (refreshDevices || !this.lastDeviceListRefreshAt) this.lastDeviceListRefreshAt = startedAt;
+        this.nextDeviceAttemptAt = 0;
         this.lastGroupCryptoWarmDurationMs = this.lastGroupCryptoWarmAt - startedAt;
         this.warmedGroupDeviceCount = deviceJids.length;
         if (force) {
@@ -5944,6 +6015,8 @@ export class BotService extends EventEmitter {
         return true;
       } catch (error) {
         if (!current()) return false;
+        this.nextDeviceAttemptAt = Date.now() + 30_000;
+        this.lastGroupCryptoWarmAt = 0;
         this.lastGroupCryptoWarmDurationMs = Date.now() - startedAt;
         this.logger.warning(`Pré-aquecimento criptográfico não concluído: ${this.getErrorMessage(error)}.`);
         return false;
@@ -5970,7 +6043,7 @@ export class BotService extends EventEmitter {
 
     const startedAt = Date.now();
     try {
-      await keys.get("sender-key-memory", [jid]);
+      await this.withTimeout(keys.get("sender-key-memory", [jid]), SOCKET_QUERY_TIMEOUT_MS, "Tempo esgotado ao preparar o grupo.");
       if (socket !== this.sock || generation !== this.warmGeneration || this.stopping) return false;
       this.lastSenderKeyWarmAt = Date.now();
       this.lastSenderKeyWarmDurationMs = this.lastSenderKeyWarmAt - startedAt;
@@ -6034,6 +6107,11 @@ export class BotService extends EventEmitter {
     }
   }
 
+  private recordSocketResponse() {
+    this.lastVerifiedRoundTripAt = this.lastSocketActivityAt = Date.now();
+    this.socketProbeFailures = this.missedRoundTrips = this.groupCheckTimeouts = this.consecutiveHealthCheckFailures = 0;
+  }
+
   private trackSocketActivity(socket: any) {
     this.removeSocketActivityListener?.();
     const activity = () => {
@@ -6065,6 +6143,7 @@ export class BotService extends EventEmitter {
 
   private async probeSocket(socket: any) {
     const lastActivity = this.lastSocketActivityAt;
+    const lastResponse = this.lastVerifiedRoundTripAt;
     const startedAt = process.hrtime.bigint();
     try {
       const query = socket.query({
@@ -6082,11 +6161,12 @@ export class BotService extends EventEmitter {
       if (response == null) throw new Error("Ping sem resposta.");
       if (this.sock !== socket || this.stopping) return;
       this.lastSocketRttMs = roundMetric(Number(process.hrtime.bigint() - startedAt) / 1_000_000);
-      this.lastSocketActivityAt = Date.now();
-      this.socketProbeFailures = 0;
+      this.recordSocketResponse();
     } catch {
-      if (this.sock !== socket || this.stopping || this.lastSocketActivityAt !== lastActivity) return;
+      if (this.sock !== socket || this.stopping || this.lastVerifiedRoundTripAt !== lastResponse) return;
+      this.missedRoundTrips++;
       this.lastSocketRttMs = undefined;
+      if (this.lastSocketActivityAt !== lastActivity) return;
       this.socketProbeFailures++;
       this.recoverUnresponsiveSocket(socket);
     }
@@ -6442,6 +6522,11 @@ export class BotService extends EventEmitter {
         metadata = { ...metadata, announce: this.groupState === "closed" };
       }
       if (metadata) {
+        if (metadata.id && metadata.id !== jid) throw new Error("A consulta retornou outro grupo do WhatsApp.");
+        if (metadata.id === jid) {
+          this.recordSocketResponse();
+          if (jid === this.preparedTargetJid && Array.isArray(metadata.participants)) this.lastFullMetadataWarmAt = Date.now();
+        }
         this.groupMetadataCache.set(jid, metadata);
         this.updateMembershipFromMetadata(jid, metadata);
       }
