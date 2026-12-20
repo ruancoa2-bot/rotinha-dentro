@@ -13,7 +13,11 @@ export type NeighborhoodSelection = {
   selections: { detection: DetectedRouteCode; preferenceIndex: number }[];
 };
 
-type Row = { text: string; words: OcrLine["words"]; confidence: number; districtText?: string; localityText?: string; trailingCellText?: string; paradas?: number; pacotes?: number };
+type Row = {
+  text: string; words: OcrLine["words"]; confidence: number;
+  districtText?: string; localityText?: string; trailingCellText?: string;
+  paradas?: number; pacotes?: number; inferredO?: boolean; inferredColumns?: boolean;
+};
 type Match = { row: Row; code: string; confidence: number; variant: number; regiao?: string; paradas?: number; pacotes?: number; requiresThreeEvidence?: boolean; cageConfirmed?: boolean; cageConflict?: boolean; inferredCode?: boolean };
 
 function hasRowGeometry(row: Row) {
@@ -25,7 +29,7 @@ function hasRowGeometry(row: Row) {
 function hasStructuredRouteRow(match: Match) {
   return hasRowGeometry(match.row) && !match.requiresThreeEvidence && !match.inferredCode &&
     Boolean(match.row.districtText || match.row.trailingCellText) &&
-    (match.paradas !== undefined || match.pacotes !== undefined || Boolean(match.row.districtText) && /\bAT[A-Z0-9]{8,}\b/i.test(match.row.text))
+    (match.paradas !== undefined || match.pacotes !== undefined || !match.row.inferredColumns && Boolean(match.row.districtText) && /\bAT[A-Z0-9]{8,}\b/i.test(match.row.text))
     && (!/^[MN]-/.test(match.code) || match.cageConfirmed || match.confidence >= 65);
 }
 
@@ -436,7 +440,7 @@ function matchPreference(row: Row, preference: MonitoredRoute, ignoreRegion = fa
   }).map((word) => word.cageVerificationConfidence ?? word.confidence);
   const confidence = Math.round(Math.min(row.confidence, ...(wordConfidence.length ? wordConfidence : [row.confidence])));
   return { code, confidence, ...(regiao ? { regiao } : {}), ...extractQuantitiesAfterAt(row), requiresThreeEvidence,
-    cageConfirmed: cageEvidence.verified, cageConflict: cageEvidence.conflict, inferredCode: Boolean(misreadFourCode && !codeMatches.length) };
+    cageConfirmed: cageEvidence.verified, cageConflict: cageEvidence.conflict, inferredCode: row.inferredO || Boolean(misreadFourCode && !codeMatches.length) };
 }
 
 function extractQuantitiesAfterAt(row: Row | string) {
@@ -577,14 +581,17 @@ function readCageRows(variants: RouteOcrResult[]) {
     for (const row of reading) {
       // Explicit I/i may be split across words, even in a crop without AT.
       row.text = row.text.replace(/^[\s|;]*[IiİıÍí]\s*[-_‐‑–—−:.]?\s*(\d{1,2})(?=$|[\s|;,])/, "I-$1");
-      // A thin I often becomes 1, l or |. Require an explicit separator
-      // and the AT cell immediately after it. Uppercase L is a real cage.
-      const match = row.text.match(/^[\s|;]*([I1l|]|[Ii][1l])\s*[-_‐‑–—−:.]\s*(\d{1,2})[\s|;,]+([Aa][Tt]\s*)?([A-Za-z0-9]{8,})\b/);
+      // A thin I can become 1, l or | and an O can become zero. Only
+      // recover a leading cage with an explicit separator next to its AT.
+      const match = row.text.match(/^[\s|;]*([I1l|Oo0]|[Ii][1l])\s*([-_‐‑–—−:.])\s*(\d{1,2})[\s|;,]+([Aa][Tt]\s*|[AÀaà]\s+)?([A-Za-z0-9]{8,})\b/);
       if (!match) continue;
-      const [, glyph, number, prefix, id] = match;
-      const key = number + ":" + id.toUpperCase();
-      const text = "I-" + number + " AT" + id + row.text.slice(match[0].length);
-      if (prefix && glyph.length === 1) {
+      const [, glyph, separator, number, prefix, id] = match;
+      if (glyph === "0" && (separator === "." || separator === ":" || row.words.some(w => w.cageLetterConflict))) continue;
+      const code = (/[Oo0]/.test(glyph) ? "O-" : "I-") + number;
+      const key = code + ":" + id.toUpperCase();
+      const text = code + " AT" + id + row.text.slice(match[0].length);
+      if (glyph === "0") row.inferredO = true;
+      if (prefix?.trim().toUpperCase() === "AT" && glyph.length === 1) {
         row.text = text;
         if (variants.length > 1 && hasRowGeometry(row)) {
           const sources = confirmed.get(key) || new Set<number>();
@@ -593,7 +600,7 @@ function readCageRows(variants: RouteOcrResult[]) {
         }
       } else if (variants.length > 1 && /^\d{8}[A-Za-z0-9]{2,}$/.test(id)) {
         // Sparse OCR sometimes drops "AT" or doubles the stroke (I1-11).
-        // Only corroborate the identical number AND identifier in a different reading.
+        // The whole code and identifier must agree in another reading.
         pending.push({ row, variant, key, text });
       }
     }
@@ -652,11 +659,20 @@ function readRows(reading: RouteOcrResult): Row[] {
   const localityEnd = localityHeader && districtHeader && localityHeader.left < districtHeader.left
     ? districtStart : undefined;
   const metricColumns = detectMetricColumns(groups);
-  return groups.map((words) => {
-    const sorted = [...words].sort((left, right) => left.left - right.left);
+  for (const words of groups) words.sort((a, b) => a.left - b.left);
+  const compact = !districtHeader && !localityHeader && !metricColumns.length
+    ? inferCompactColumns(groups) : undefined;
+  return groups.map((sorted) => {
     const quantities = inferRowQuantities(sorted, metricColumns);
     const rowAt = sorted.find(word => /^AT[A-Z0-9]{8,}$/i.test(word.text));
     const text = sorted.map(word => {
+      if (word.verifiedCageCode?.startsWith("O-")) return word.verifiedCageCode;
+      // In aligned, headerless tables a link can read PpP-27 or p-27
+      // even when the AT is split. Never collapse mixed letters or I/l.
+      if (compact && word === sorted[0] && word.left < compact.cluster) {
+        const link = word.text.match(/^([A-Z])\1{0,2}[-_–—](\d{1,2})$/i);
+        if (link && !/[il]/i.test(link[1])) return link[1].toUpperCase() + "-" + link[2];
+      }
       // Link fonts also yield k-15 / kK-31. Canonicalize only complete cage
       // cells before the AT; a lowercase l remains ambiguous with I.
       if (rowAt && word.left < rowAt.left && /^[A-Za-z]/.test(word.text) && !/^l[-_–—:.\s]*\d/.test(word.text)) {
@@ -664,6 +680,11 @@ function readRows(reading: RouteOcrResult): Row[] {
       }
       return word.text;
     }).join(" ");
+    const cells = compact && sorted.some(w => Math.abs(w.left - compact.cluster) <= compact.tolerance)
+      ? { inferredColumns: true,
+        localityText: sorted.filter(w => w.left >= compact.cluster - compact.tolerance && w.left < compact.district - compact.tolerance).map(w => w.text).join(" "),
+        districtText: sorted.filter(w => w.left >= compact.district - compact.tolerance).map(w => w.text).join(" ") }
+      : undefined;
     return { text, words: sorted,
       districtText: districtStart !== undefined && sorted[0].top > districtHeader!.top + districtHeader!.height
         ? sorted.filter((word) => word.left + word.width / 2 >= districtStart && (districtEnd === undefined || word.left + word.width / 2 < districtEnd)).map((word) => word.text).join(" ") : undefined,
@@ -672,10 +693,37 @@ function readRows(reading: RouteOcrResult): Row[] {
           const center = word.left + word.width / 2;
           return center >= localityStart && (localityEnd === undefined || center < localityEnd);
         }).map((word) => word.text).join(" ") : undefined,
-      trailingCellText: districtStart === undefined ? inferTrailingCellText(sorted) : undefined,
+      trailingCellText: districtStart === undefined && !cells ? inferTrailingCellText(sorted) : undefined,
+      ...cells,
       ...quantities,
       confidence: sorted.reduce((total, word) => total + word.confidence, 0) / sorted.length };
   });
+}
+
+// Headerless ROTA | AT | CLUSTER | BAIRRO. Infer only the column positions
+// from repeated gaps. Never fill a missing neighborhood with the cluster.
+function inferCompactColumns(groups: OcrLine["words"][]) {
+  const positions: { cluster: number; district: number; tolerance: number }[] = [];
+  for (const words of groups) {
+    const at = words.findIndex(w => /^(?:AT[A-Z0-9]{8,}|\d{8}[A-Z0-9]{2,})$/i.test(w.text));
+    if (at < 1) continue;
+    const cluster = words.findIndex((w, i) => i > at && /[\p{L}\d]/u.test(w.text));
+    if (cluster < 0 || !/\p{L}/u.test(words[cluster].text)) continue;
+    for (let i = words.length - 1; i > cluster; i--) {
+      const previous = words[i - 1];
+      const gap = words[i].left - previous.left - previous.width;
+      if (gap < words[i].height * 2) continue;
+      if (/\p{L}/u.test(words[i].text)) {
+        positions.push({ cluster: words[cluster].left, district: words[i].left, tolerance: words[i].height * 0.5 });
+      }
+      break;
+    }
+  }
+  if (positions.length < 2) return undefined;
+  const median = positions.sort((a, b) => a.district - b.district)[Math.floor(positions.length / 2)];
+  const aligned = positions.filter(p => Math.abs(p.district - median.district) <= median.tolerance
+    && Math.abs(p.cluster - median.cluster) <= median.tolerance);
+  return aligned.length > positions.length / 2 ? median : undefined;
 }
 
 type MetricColumn = { center: number; tolerance: number; left?: number; right?: number; below?: number };

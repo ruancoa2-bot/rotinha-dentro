@@ -3210,9 +3210,10 @@ export class BotService extends EventEmitter {
         && selectedMetrics.some(({ paradas }) => paradas === undefined);
       const mixedPackages = selectedMetrics.some(({ pacotes }) => pacotes !== undefined)
         && selectedMetrics.some(({ pacotes }) => pacotes === undefined);
-      if (decision.status === "selected" && decision.detection && !mixedStops && !mixedPackages) {
-        // A confirmed Centro must not suppress the second reading of Novo Jóquei.
-        // Skip unrelated neighborhoods, including ones with no region selected.
+      // Another ready route must not skip confirmation of a preferred O/0 cage.
+      const pendingO = decision.detections.some(item => item.code.startsWith("O-") && !item.safeForAutomatic);
+      if (decision.status === "selected" && decision.detection && !mixedStops && !mixedPackages && !pendingO) {
+        // Only recheck regional preferences present in this image.
         const regionPending = new Set(preferences
           .filter(item => item.regiao && supportsNeighborhoodRegion(item.bairro))
           .map(item => normalizeNeighborhoodIdentity(canonicalConfiguredNeighborhood(item.bairro))));

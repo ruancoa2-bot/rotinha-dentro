@@ -6,7 +6,7 @@ import { createWorker } from "tesseract.js";
 import { MonitoredRoute, RomaneioRouteSummary } from "../shared/types";
 import { acquireGlobalOcrCpu } from "./ocrGlobalLock";
 import { getOcrRuntimeBudget } from "../services/runtimeCapacity";
-import { verifyAmbiguousCageLetters } from "./ocrCageLetterVerification";
+import { darkTableBorder, verifyAmbiguousCageLetters, verifyClippedRoundCages } from "./ocrCageLetterVerification";
 
 export type OcrWord = {
   text: string;
@@ -82,6 +82,7 @@ export async function readRouteImageOcr(imagePath: string, options: { maxReading
   const variants: Awaited<ReturnType<typeof createPreprocessedImages>> = [];
   const finish = async (readings: RouteOcrResult[]) => {
     const result = combineOcrReadings(readings);
+    await verifyClippedRoundCages(readings, variants).catch(() => undefined);
     try {
       const checked = await verifyAmbiguousCageLetters(readings, variants, readSingleRouteImageOcr);
       if (checked.verified || checked.conflicts) result.source += ` + conferencia-MN:${checked.verified}/${checked.conflicts}`;
@@ -529,9 +530,9 @@ export async function createPreprocessedImages(imagePath: string, preferCageCrop
         // Whiten the normalized background and add padding after inversion,
         // so grid lines fade without inverting the border or sharpening J to I.
         [inverted, async () => sharp(await normalizedDarkInput()).linear(1.5, -12)
-          .extend({ top: 16, bottom: 16, left: 16, right: 16, background: "white" }).png().toFile(inverted)],
+          .extend(darkTableBorder).png().toFile(inverted)],
         [invertedBinary, async () => sharp(await normalizedDarkInput())
-          .threshold(180).extend({ top: 16, bottom: 16, left: 16, right: 16, background: "white" }).png().toFile(invertedBinary)]
+          .threshold(180).extend(darkTableBorder).png().toFile(invertedBinary)]
       ]);
       return await materializeVariants(selectedVariants, jobs, lazy);
     }
@@ -855,14 +856,17 @@ export function findAllGaiolaCodesFromOcr(ocr: RouteOcrResult) {
 
 export function getCageLetterEvidence(words: OcrWord[], code: string) {
   const related = words.filter(word => {
+    if (word.verifiedCageCode?.startsWith("O-")) return /^[DO]-/.test(code) && word.verifiedCageCode.slice(1) === code.slice(1);
     if (word.verifiedCageCode && /^[MN]-\d{1,2}$/.test(word.verifiedCageCode)) {
       return !code || word.verifiedCageCode.slice(1) === code.slice(1);
     }
     const raw = extractStandaloneGaiolaCode(word.text);
-    return word.cageLetterConflict && /^[MNI]-\d{1,2}$/.test(raw) && raw.slice(1) === code.slice(1);
+    return word.cageLetterConflict && /^[MNIDO]-\d{1,2}$/.test(raw) && raw.slice(1) === code.slice(1);
   });
   const codes = new Set(related.map(word => word.verifiedCageCode).filter((value): value is string => Boolean(value)));
-  return { code: codes.size === 1 ? [...codes][0] : code, verified: codes.size === 1,
+  const resolved = codes.size === 1 ? [...codes][0] : code;
+  // The O shape check uses the original pixels, not two independent OCR passes.
+  return { code: resolved, verified: codes.size === 1 && !resolved.startsWith("O-"),
     conflict: codes.size > 1 || related.some(word => word.cageLetterConflict) };
 }
 

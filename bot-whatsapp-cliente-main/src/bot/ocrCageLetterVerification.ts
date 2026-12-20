@@ -6,6 +6,7 @@ import type { OcrWord, RouteOcrResult } from "./ocr";
 
 type Anchor = { word: OcrWord; code: string; at: string };
 type ImageVariant = { path: string; label: string };
+export const darkTableBorder = { top: 16, bottom: 16, left: 16, right: 16, background: "white" };
 const codeOf = (text: string) => {
   const match = text.trim().match(/^([MmNnIi1|l])\s*[-_–—:.]?\s*(\d{1,2})$/);
   return match ? `${match[1].toUpperCase()}-${match[2]}` : undefined;
@@ -15,6 +16,77 @@ const sameRow = (a: OcrWord, b: OcrWord) => {
   return overlap >= Math.min(a.height, b.height) * 0.45
     && Math.abs(a.top + a.height / 2 - b.top - b.height / 2) <= Math.max(a.height, b.height) * 0.6;
 };
+
+// On tight dark screenshots Tesseract can turn an O touching the left edge
+// into D. A real D has a continuous stem. Check both corners and the hole
+// inside the first glyph, stopping at the whitespace before the hyphen.
+function roundCageShape(word: OcrWord, pixels: Buffer, stride: number) {
+  const columns: { top: number; bottom: number; count: number }[] = [];
+  const end = Math.min(stride, word.left + word.height + 2);
+  for (let x = word.left; x < end; x++) {
+    let top = word.height, bottom = -1, count = 0;
+    for (let y = 0; y < word.height; y++) {
+      if (pixels[(word.top + y) * stride + x] > 120) continue;
+      top = Math.min(top, y);
+      bottom = y;
+      count++;
+    }
+    if (!count && columns.length) break;
+    if (count) columns.push({ top, bottom, count });
+  }
+  if (columns.length < 8 || columns.length < word.height * 0.5 || columns.length > word.height) return;
+  const top = Math.min(...columns.map(c => c.top));
+  const bottom = Math.max(...columns.map(c => c.bottom));
+  const height = bottom - top + 1;
+  const middle = columns[Math.floor(columns.length / 2)];
+  if (height < 12 || middle.count > height * 0.55 || middle.top > top + 1 || middle.bottom < bottom - 1) return;
+  // A Q can have the same loop but its tail descends below the digits.
+  // With a tail we must not infer O, even if both OCR passes return zero.
+  let baseline = -1;
+  for (let x = word.left + Math.ceil(word.width / 2); x < word.left + word.width; x++) {
+    for (let y = word.height - 1; y > baseline; y--) {
+      if (pixels[(word.top + y) * stride + x] <= 120) baseline = y;
+    }
+  }
+  if (baseline < 0) return;
+  if (bottom - baseline >= Math.max(3, height * 0.12)) return "descender";
+  const left = columns[0];
+  if (left.top > top && left.bottom < bottom && left.count >= height * 0.5
+    && left.count <= height * 0.9 && columns[columns.length - 1].count < height * 0.8) return "O";
+}
+
+/** Use the already inverted pixels. No extra OCR pass or new image file. */
+export async function verifyClippedRoundCages(readings: RouteOcrResult[], variants: ImageVariant[]) {
+  const image = variants.find(item => item.label === "bairros-tabela-escura-invertida");
+  if (!image) return;
+  const words = readings.filter(item => variants.some(v => v.path === image.path && item.source.endsWith(":" + v.label)))
+    .flatMap(item => item.lines.flatMap(line => line.words));
+  const clipped = words.filter(w => w.left === darkTableBorder.left && w.height >= 12 && /^[D0]-\d{1,2}$/.test(w.text));
+  if (!clipped.length) return;
+  const ats = words.filter(w => /^AT[A-Z0-9]{8,}/i.test(w.text));
+  const candidates = clipped.filter(w => ats.some(at => at.left > w.left + w.width && sameRow(w, at)));
+  if (!candidates.length) return;
+  const { default: sharp } = await import("sharp");
+  const width = Math.max(...candidates.map(w => w.left + w.width));
+  const height = Math.max(...candidates.map(w => w.top + w.height));
+  const data = await sharp(image.path).extract({ left: 0, top: 0, width, height }).grayscale().raw().toBuffer();
+  for (const word of candidates) {
+    const shape = roundCageShape(word, data, width);
+    if (shape === "descender") word.cageLetterConflict = true;
+    if (shape !== "O") continue;
+    word.verifiedCageCode = "O" + word.text.slice(1);
+    // Sparse and dense passes use the exact same pixels. A clipped loop
+    // sometimes becomes "0D", "D0" or "p" in the other pass. Only reconcile
+    // overlapping boxes with identical digits and the same right edge.
+    for (const other of words) {
+      if (/^(?:0D|D0|p)-\d{1,2}$/.test(other.text) && other.text.endsWith(word.text.slice(1))
+        && Math.abs(other.left - word.left) <= 5
+        && Math.abs(other.left + other.width - word.left - word.width) <= 3 && sameRow(word, other)) {
+        other.verifiedCageCode = word.verifiedCageCode;
+      }
+    }
+  }
+}
 
 function anchors(reading: RouteOcrResult): Anchor[] {
   const words = reading.lines.flatMap(line => line.words || []);

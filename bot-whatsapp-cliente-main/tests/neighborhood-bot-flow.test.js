@@ -342,6 +342,54 @@ test("restrição regional persiste no caminho real e na trava final antes do au
   assert.match(bot.findOcrConditionViolation([{ bairro: "Centro", regiao: "Campos - Centro", paradas: 27 }]), /máximo individual de 5/);
 });
 
+test("a tabela sem cabeçalho prepara O-32 de Parque Santa Clara, sem disparar O-31 do mesmo cluster", async t => {
+  const { bot } = createBot(t);
+  const bairro = "Parque Santa Clara";
+  const regiao = "Campos - Parque Santa Clara";
+  bot.setMessageSettings("Cliente", [], [bairro], [{ cidade: "", bairro, regiao }], "ocr");
+  mockReading(t, async (_path, options) => {
+    const source = reading([
+      "0-31 AT20261218FKMIK Campos - Parque Santa Clara Parque Santo Antônio",
+      "0-32 AT20261218FKPNL Campos - Parque Santa Clara Parque Santa Clara"
+    ]);
+    for (const variant of [source, ...source.variants]) {
+      for (const row of variant.lines) {
+        row.words.forEach((word, i) => {
+          word.left = [0, 89, 207, 255, 265, 305, 340, 420, 467, 505][i];
+          word.width = word.text.length * 6;
+          word.height = 11;
+        });
+      }
+    }
+    if (options.maxReadings === 1) source.variants = [source.variants[0]];
+    return source;
+  });
+  await bot.processRouteImageBatch(batch("parque-santa-clara"), bot.latestRouteImageSequence);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente O-32"]);
+  assert.equal(bot.ocrRouteSelection.options[0].regiao, regiao);
+});
+
+test("uma segunda opção pronta não pula a confirmação da letra O na primeira opção", async t => {
+  const { bot } = createBot(t);
+  bot.configStore.save({
+    rotasMonitoradasDetalhadas: [{ bairro: "Parque Santa Clara" }, { bairro: "Flamboyant" }],
+    ocrRouteChoiceMode: "preference", ocrCageMessageLimit: 1
+  });
+  const calls = [];
+  mockReading(t, async (_path, options) => {
+    calls.push(options.maxReadings);
+    const source = reading([
+      "0-32 AT20261218FKPNL 50 80 Campos - Parque Santa Clara Parque Santa Clara",
+      "P-7 AT20261218FKPLQ 20 90 Campos - Caju Flamboyant"
+    ]);
+    if (options.maxReadings === 1) source.variants = [source.variants[0]];
+    return source;
+  });
+  await bot.processRouteImageBatch(batch("confirmar-letra-o"), bot.latestRouteImageSequence);
+  assert.deepEqual(calls, [1, 5]);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente O-32"]);
+});
+
 test("imagem prepara I-6 apenas na região escolhida para um bairro comum", async t => {
   const { bot } = createBot(t);
   bot.setMessageSettings("Cliente", [], ["Flamboyant"], [{ cidade: "", bairro: "Flamboyant", regiao: "Campos - Penha" }], "ocr");
