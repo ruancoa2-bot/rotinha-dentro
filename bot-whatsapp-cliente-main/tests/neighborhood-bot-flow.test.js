@@ -342,6 +342,21 @@ test("restrição regional persiste no caminho real e na trava final antes do au
   assert.match(bot.findOcrConditionViolation([{ bairro: "Centro", regiao: "Campos - Centro", paradas: 27 }]), /máximo individual de 5/);
 });
 
+test("imagem prepara I-6 apenas na região escolhida para um bairro comum", async t => {
+  const { bot } = createBot(t);
+  bot.setMessageSettings("Cliente", [], ["Flamboyant"], [{ cidade: "", bairro: "Flamboyant", regiao: "Campos - Penha" }], "ocr");
+  mockReading(t, async () => reading([
+    "L-6 AT20261113COFPN 10 93 Campos - Caju Flamboyant",
+    "1-6 AT20261113COFPL 27 99 Campos - Penha Flamboyant"
+  ]));
+  await bot.processRouteImageBatch(batch("region-flamboyant-i"), bot.latestRouteImageSequence);
+  assert.deepEqual(bot.pendingOcrMessages, ["Cliente I-6"]);
+  assert.equal(bot.ocrRouteSelection.options[0].regiao, "Campos - Penha");
+  assert.equal(bot.findOcrConditionViolation(bot.ocrRouteSelection.options), undefined);
+  assert.match(bot.findOcrConditionViolation([{ bairro: "Flamboyant", regiao: "Campos - Caju" }]), /região/);
+  assert.match(bot.findOcrConditionViolation([{ bairro: "Flamboyant" }]), /região/);
+});
+
 test("a leitura rápida de Centro não elimina a conferência regional de Novo Jóquei", async t => {
   const { bot } = createBot(t);
   bot.configStore.save({ rotasMonitoradasDetalhadas: [

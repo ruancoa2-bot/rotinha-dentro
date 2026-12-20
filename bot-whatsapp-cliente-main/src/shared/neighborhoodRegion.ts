@@ -11,8 +11,7 @@ export function isCentroNeighborhood(value: string) {
   return /^(?:(?:campos(?: dos goytacazes)?|sjb|sao joao da barra|sfi|sao francisco de itabapoana) )?centro$/.test(name);
 }
 
-/** Neighborhoods where the customer may constrain automatic selection by region. */
+/** A região é opcional para qualquer bairro preenchido. */
 export function supportsNeighborhoodRegion(value: string) {
-  const name = normalizeNeighborhoodIdentity(value);
-  return /^(?:campos(?: dos goytacazes)? )?(?:parque leopoldina|novo joquei)$/.test(name) || isCentroNeighborhood(name);
+  return typeof value === "string" && value.trim().length > 0;
 }

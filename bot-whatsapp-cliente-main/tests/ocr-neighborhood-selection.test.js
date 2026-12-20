@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { selectPreferredNeighborhoodFromOcr } = require("../dist/bot/ocrNeighborhoodSelection.js");
+const { selectPreferredNeighborhoodFromOcr, findManualRouteCandidatesFromOcr } = require("../dist/bot/ocrNeighborhoodSelection.js");
 const { combineRouteImageBatch, readRouteImageOcr, shutdownRouteOcrEngine } = require("../dist/bot/ocr.js");
 
 const preferred = [
@@ -258,6 +258,49 @@ test("não inventa I a partir de 1, l, barra ou letra duplicada", () => {
     assert.equal(result.status, "unsafe", code);
   }
   assert.equal(selectPreferredNeighborhoodFromOcr(consensus(["I-24 Campos dos Goytacazes Parque Rodoviário"]), preferred).status, "selected");
+});
+
+test("reconhece I e i explícitos com hífen, espaços ou palavras separadas mesmo sem AT", () => {
+  for (const code of ["i-6", "i - 6", "I‑6", "i−6", "I _ 6", "i6", "İ–6"]) {
+    const ocr = consensus([code + " Campos dos Goytacazes Parque Rodoviário"]);
+    assert.equal(selectPreferredNeighborhoodFromOcr(ocr, preferred).detection?.code, "I-6", code);
+    assert.deepEqual(findManualRouteCandidatesFromOcr(ocr).map(item => item.code), ["I-6"], code);
+  }
+});
+
+test("gaiola curta com traço ambíguo exige AT ao lado e preserva o L maiúsculo", () => {
+  for (const code of ["1-6", "l-6", "|-6", "1 - 6", "l_6", "L-6"]) {
+    const ocr = consensus([code + " AT20261113COFPL 50 99 Campos dos Goytacazes Parque Rodoviário"]);
+    const expected = code === "L-6" ? "L-6" : "I-6";
+    const selected = selectPreferredNeighborhoodFromOcr(ocr, preferred);
+    assert.equal(selected.detection?.code, expected, code);
+    assert.equal(selected.detection.paradas, 50);
+    assert.equal(selected.detection.pacotes, 99);
+    assert.deepEqual(findManualRouteCandidatesFromOcr(ocr).map(item => item.code), [expected], code);
+  }
+  for (const prefix of ["1-6", "l-6", "|-6", "1-6 AT123", "1-6 50 AT20261113COFPL", "16 AT20261113COFPL",
+    "1-123 AT20261113COFPL", "i-123 AT20261113COFPL", "AT20261113COFPL 1-6"]) {
+    const ocr = consensus([prefix + " 99 Campos dos Goytacazes Parque Rodoviário"]);
+    assert.deepEqual(selectPreferredNeighborhoodFromOcr(ocr, preferred).selections, [], prefix);
+    assert.deepEqual(findManualRouteCandidatesFromOcr(ocr), [], prefix);
+  }
+});
+
+test("segunda leitura de I só recupera o prefixo AT ausente para o mesmo identificador e número", () => {
+  const tail = " 50 99 Campos dos Goytacazes Parque Rodoviário";
+  const first = reading(["1-11 AT20261113COFPL" + tail], "a");
+  for (const prefix of ["1-11 20261113COFPL", "I1-11 20261113COFPL", "I1-11 AT20261113COFPL"]) {
+    const ocr = { ...first, variants: [reading([prefix + tail], "b"), first] };
+    const result = selectPreferredNeighborhoodFromOcr(ocr, preferred);
+    assert.equal(result.detection?.code, "I-11", prefix);
+    assert.equal(result.detection.evidenceCount, 2, prefix);
+  }
+  for (const prefix of ["1-11 20261113COFPN", "1-1 20261113COFPL"]) {
+    const ocr = { ...first, variants: [first, reading([prefix + tail], "b")] };
+    assert.deepEqual(findManualRouteCandidatesFromOcr(ocr).map(item => [item.code, item.evidenceCount]), [["I-11", 1]]);
+  }
+  const conflict = { ...first, variants: [first, reading(["L-11 AT20261113COFPL" + tail], "b")] };
+  assert.deepEqual(selectPreferredNeighborhoodFromOcr(conflict, preferred).selections, []);
 });
 
 test("recupera I-24 pela gaiola ambigua quando a mesma linha possui AT completo", () => {

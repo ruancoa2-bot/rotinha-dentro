@@ -3815,7 +3815,7 @@ function PanelApp() {
               </div>
               <button className="button" disabled={busy} type="button" onClick={() => setGroupEditor("image")}>Editar preferências</button>
             </div>
-            <p className="approval-message">O bot identifica os bairros e confere a região somente para Centro. Depois aplica os limites e ordena {snapshot.config.ocrRouteChoiceMode === "preference" ? "pela sua preferência" : `pelo menor número de ${snapshot.config.ocrRouteChoiceMetric === "packages" ? "pacotes" : "paradas"}`}. Pode enviar até {snapshot.config.ocrCageMessageLimit || 3} rota(s) por imagem.</p>
+            <p className="approval-message">O bot confere a região de cada bairro que tiver esse filtro. Sem o filtro, aceita qualquer região. Depois aplica os limites e ordena {snapshot.config.ocrRouteChoiceMode === "preference" ? "pela sua preferência" : `pelo menor número de ${snapshot.config.ocrRouteChoiceMetric === "packages" ? "pacotes" : "paradas"}`}. Pode enviar até {snapshot.config.ocrCageMessageLimit || 3} rota(s) por imagem.</p>
             <div className={`ocr-quantity-limit-notice ${snapshot.config.ocrMaxStops || snapshot.config.ocrMaxPackages ? "has-limits" : ""}`}>
               <strong>{snapshot.config.ocrMaxStops || snapshot.config.ocrMaxPackages ? "Limites gerais que podem bloquear o envio" : "Sem limites gerais de paradas ou pacotes"}</strong>
               {snapshot.config.ocrMaxStops || snapshot.config.ocrMaxPackages ? (

@@ -54,8 +54,8 @@ function conflictingAtCodes(matches: Match[]) {
 export function findManualRouteCandidatesFromOcr(ocr: RouteOcrResult): DetectedRouteCode[] {
   const variants = ocr.variants?.length ? ocr.variants : [ocr];
   const found = new Map<string, Array<DetectedRouteCode & { variant: number }>>();
-  for (const [variant, reading] of variants.entries()) {
-    for (const row of readRows(reading)) {
+  for (const [variant, rows] of readCageRows(variants).entries()) {
+    for (const row of rows) {
       const exact = [...row.text.matchAll(/(?:^|[\s|;])([A-Z])[-_\u2013\u2014:.\s]*(\d{1,2})(?=$|[\s|;,])/g)];
       const misreadFour = [...row.text.matchAll(/(?:^|[\s|;])([A-Z])[-_\u2013\u2014:.\s]*(\d)\s*[uU]4?(?=$|[\s|;,])/g)];
       const codes = new Set([
@@ -148,7 +148,7 @@ export function selectPreferredNeighborhoodFromOcr(
   if (!configured.length) return { status: "unconfigured", reason: "Nenhum bairro preferido configurado.", detections: [], selections: [] };
 
   const variants = ocr.variants?.length ? ocr.variants : [ocr];
-  const rows = variants.map(readRows);
+  const rows = readCageRows(variants);
   const detections: DetectedRouteCode[] = [];
   const selections: NeighborhoodSelection["selections"] = [];
   const selectedCodes = new Set<string>();
@@ -331,11 +331,6 @@ function matchPreference(row: Row, preference: MonitoredRoute, ignoreRegion = fa
   const misreadFourCodes = [...row.text.matchAll(/(?:^|[\s|;])([A-Z])[-_\u2013\u2014:.\s]*(\d)\s*[uU]4?(?=$|[\s|;,])/g)];
   let code = codeMatches.length === 1 && suspiciousCodes.length === 0
     ? `${codeMatches[0][1].toUpperCase()}-${codeMatches[0][2]}` : "";
-  // In the narrow route column Tesseract frequently reads I-24 as 1-24,
-  // l-24 or |-24. Recover only a two-digit I route when the same physical row
-  // also contains a complete AT identifier; consensus across OCR treatments is
-  // still required before automatic dispatch.
-  const suspiciousPrefix = suspiciousCodes.length === 1 ? suspiciousCodes[0][1] : "";
   const hasExactAt = /\bAT[A-Z0-9]{8,}\b/i.test(row.text);
   const malformedSingleI = row.text.match(/(?:^|[\s|;])(-{1,2}\s*(\d))(?=$|[\s|;,])/);
   let requiresThreeEvidence = false;
@@ -345,9 +340,6 @@ function matchPreference(row: Row, preference: MonitoredRoute, ignoreRegion = fa
   // required before this code can be sent automatically.
   if (!code && hasExactAt && misreadFourCodes.length === 1 && suspiciousCodes.length === 0) {
     code = `${misreadFourCodes[0][1].toUpperCase()}-${misreadFourCodes[0][2]}4`;
-  }
-  if (!code && hasExactAt && /^[1|li]$/i.test(suspiciousPrefix) && suspiciousCodes[0][2].length === 2) {
-    code = `I-${suspiciousCodes[0][2]}`;
   }
   if (!code && hasExactAt && malformedSingleI) {
     code = `I-${malformedSingleI[2]}`;
@@ -574,6 +566,43 @@ function stripMetadata(text: string) {
     remaining = remaining.replace(/^(?:AT[A-Z0-9]{6,}|\d+(?:[.:/-]\d+)*|AM|PM)\b[\s|;,:]*/i, "");
   }
   return remaining.trim();
+}
+
+/** Normalize the leading cage once for both automatic selection and manual review. */
+function readCageRows(variants: RouteOcrResult[]) {
+  const rows = variants.map(readRows);
+  const confirmed = new Map<string, Set<number>>();
+  const pending: { row: Row; variant: number; key: string; text: string }[] = [];
+  for (const [variant, reading] of rows.entries()) {
+    for (const row of reading) {
+      // Explicit I/i may be split across words, even in a crop without AT.
+      row.text = row.text.replace(/^[\s|;]*[IiİıÍí]\s*[-_‐‑–—−:.]?\s*(\d{1,2})(?=$|[\s|;,])/, "I-$1");
+      // A thin I often becomes 1, l or |. Require an explicit separator
+      // and the AT cell immediately after it. Uppercase L is a real cage.
+      const match = row.text.match(/^[\s|;]*([I1l|]|[Ii][1l])\s*[-_‐‑–—−:.]\s*(\d{1,2})[\s|;,]+([Aa][Tt]\s*)?([A-Za-z0-9]{8,})\b/);
+      if (!match) continue;
+      const [, glyph, number, prefix, id] = match;
+      const key = number + ":" + id.toUpperCase();
+      const text = "I-" + number + " AT" + id + row.text.slice(match[0].length);
+      if (prefix && glyph.length === 1) {
+        row.text = text;
+        if (variants.length > 1 && hasRowGeometry(row)) {
+          const sources = confirmed.get(key) || new Set<number>();
+          sources.add(variant);
+          confirmed.set(key, sources);
+        }
+      } else if (variants.length > 1 && /^\d{8}[A-Za-z0-9]{2,}$/.test(id)) {
+        // Sparse OCR sometimes drops "AT" or doubles the stroke (I1-11).
+        // Only corroborate the identical number AND identifier in a different reading.
+        pending.push({ row, variant, key, text });
+      }
+    }
+  }
+  for (const { row, variant, key, text } of pending) {
+    const sources = confirmed.get(key);
+    if (sources && (sources.size > 1 || !sources.has(variant))) row.text = text;
+  }
+  return rows;
 }
 
 function readRows(reading: RouteOcrResult): Row[] {

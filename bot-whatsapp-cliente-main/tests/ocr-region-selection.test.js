@@ -135,12 +135,26 @@ test("preferência antiga sem região continua aceitando Centro de qualquer regi
   assert.equal(result.detection.code, "J-21");
 });
 
-test("outros bairros ignoram restrições regionais antigas e mantêm leitura estrutural única", () => {
-  const source = table([{ code: "F-2", stops: 20, region: "Campos - Região diferente", district: "Parque Penha" }], true);
-  const result = selectPreferredNeighborhoodFromOcr(source, [{ bairro: "Parque Penha", regiao: "Campos - Outra região" }]);
+test("bairro sem filtro de região mantém leitura estrutural única", () => {
+  const source = table([{ code: "F-2", stops: 20, region: "Campos - Penha", district: "Parque Penha" }], true);
+  const result = selectPreferredNeighborhoodFromOcr(source, [{ bairro: "Parque Penha" }]);
   assert.equal(result.status, "selected");
   assert.equal(result.detection.evidenceCount, 1);
 });
+
+for (const headers of [true, false]) {
+  test("qualquer bairro exige a região escolhida na mesma linha, cabeçalho " + headers, () => {
+    const filter = { bairro: "Jardim Azul", regiao: "Campos - Penha" };
+    const right = { code: "F-2", stops: 35, region: filter.regiao, district: filter.bairro };
+    const wrong = { ...right, code: "F-3", stops: 10, region: "Campos - Caju" };
+    const selected = selectPreferredNeighborhoodFromOcr(consensus([wrong, right], headers), [filter]);
+    assert.deepEqual(selected.selections.map(item => item.detection.code), ["F-2"]);
+    for (const row of [wrong, { ...wrong, region: undefined }, { ...wrong, region: "Campos - Penha Norte" }]) {
+      const rows = [row, { ...right, district: "Outro bairro" }];
+      assert.deepEqual(selectPreferredNeighborhoodFromOcr(consensus(rows, headers), [filter]).selections, []);
+    }
+  });
+}
 
 test("configuração e presets preservam região após reiniciar; duplicação considera região", (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "region-config-"));
@@ -149,10 +163,12 @@ test("configuração e presets preservam região após reiniciar; duplicação c
   const leopoldina = { bairro: "Parque Leopoldina", regiao: "Campos - Parque Leopoldina" };
   const joquei = { bairro: "Novo Jóquei", regiao: "Campos - Penha" };
   const routes = normalizeNeighborhoodPreferences([preference, { ...preference, regiao: "Campos - Centro" }, { ...preference }, leopoldina, leopoldina,
-    joquei, { ...joquei, bairro: "Novo Jockey" }, { ...joquei, regiao: "Campos - Caju" }]);
-  assert.equal(routes.length, 5);
+    joquei, { ...joquei, bairro: "Novo Jockey" }, { ...joquei, regiao: "Campos - Caju" },
+    { bairro: "Parque Penha", regiao: "Campos - Penha" }]);
+  assert.equal(routes.length, 6);
   assert.equal(routes[3].regiao, joquei.regiao);
   assert.equal(routes[4].regiao, "Campos - Caju");
+  assert.equal(routes[5].regiao, "Campos - Penha");
   const store = new ConfigStore(file);
   store.save({ rotasMonitoradasDetalhadas: routes, routePresets: [{ id: "region", name: "Centro certo", routes, createdAt: "2026-10-29", updatedAt: "2026-10-29" }] });
   const reloaded = new ConfigStore(file).load();
@@ -211,5 +227,5 @@ test("preferencia e editor preservam a regiao configurada do Parque Leopoldina",
     { bairro: "Parque Leopoldina", regiao: "Campos - Parque Leopoldina" },
     { bairro: "Parque Penha", regiao: "Campos - Outra regiao" }
   ]);
-  assert.deepEqual(routes, [{ cidade: "", bairro: "Parque Leopoldina", regiao: "Campos - Parque Leopoldina", enabled: true }, { cidade: "", bairro: "Parque Penha", enabled: true }]);
+  assert.deepEqual(routes, [{ cidade: "", bairro: "Parque Leopoldina", regiao: "Campos - Parque Leopoldina", enabled: true }, { cidade: "", bairro: "Parque Penha", regiao: "Campos - Outra regiao", enabled: true }]);
 });

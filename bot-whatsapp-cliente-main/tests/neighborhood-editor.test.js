@@ -232,8 +232,10 @@ test("editor do target mantém códigos manuais e não aplica preferências da I
   assert.equal(editor.saved[0][9], "manual");
 });
 
-test("botão de mapa aparece para Centro e cancelar não altera a região salva", () => {
+test("mapa aparece quando o bairro está preenchido e cancelar não altera a região salva", () => {
   const editor = renderEditor();
+  assert.equal(editor.all((node) => /Editar região da preferência/.test(node.props["aria-label"] || "")).length, 1);
+  editor.change(editor.find((node) => node.props["aria-label"] === "Bairro da preferência 1"), "  ");
   assert.equal(editor.all((node) => /Editar região da preferência/.test(node.props["aria-label"] || "")).length, 0);
   editor.change(editor.find((node) => node.props["aria-label"] === "Bairro da preferência 1"), "Centro");
   assert.equal(editor.all((node) => /Escolher região da preferência/.test(node.props["aria-label"] || "")).length, 0);
@@ -246,7 +248,7 @@ test("botão de mapa aparece para Centro e cancelar não altera a região salva"
 });
 
 
-for (const bairro of ["Novo Jóquei", "Novo Joquei", "NOVO JOCKEY", "Campos - Novo Jóquei"]) {
+for (const bairro of ["Novo Jóquei", "Novo Joquei", "NOVO JOCKEY", "Campos - Novo Jóquei", "Jardim Azul", "Ururaí"]) {
   test("mapa permite configurar e salvar a região de " + bairro, () => {
     const editor = renderEditor({ detectedRegions: ["Campos - Penha"] });
     const field = label => editor.find(node => node.props["aria-label"] === label + " da preferência 1");
@@ -275,7 +277,6 @@ test("ao trocar Centro por Novo Jóquei o editor não herda a região anterior",
 
 test("editor permite configurar a regiao do Parque Leopoldina", () => {
   const editor = renderEditor();
-  assert.equal(editor.all((node) => /Editar regi.o da prefer.ncia/.test(node.props["aria-label"] || "")).length, 0);
   editor.change(editor.find((node) => /Bairro da prefer.ncia 1/.test(node.props["aria-label"] || "")), "Parque Leopoldina");
   editor.click(editor.find((node) => /Editar regi.o da prefer.ncia 1/.test(node.props["aria-label"] || "")));
   assert.equal(editor.find((node) => node.type === "h2" && node.props.id === "region-editor-title").props.children, "Regi\u00e3o de Parque Leopoldina");

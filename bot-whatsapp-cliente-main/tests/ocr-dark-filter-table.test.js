@@ -152,5 +152,21 @@ test("OCR real lê tabelas escuras com filtros, linha única e recorte sem cabe�
     const joqueiOcr = await readRouteImageOcr(joqueiImage, { maxReadings: 5, fastFirst: true, preferCageCrop: false });
     const filtered = selectPreferredNeighborhoodFromOcr(joqueiOcr, [{ bairro: "Novo Jóquei", regiao: "Campos - Penha" }]);
     assert.deepEqual(filtered.selections.map(item => item.detection.code), ["F-9"], JSON.stringify(joqueiOcr.variants.map(item => item.text)));
+
+    const letterRows = ["I-26", "i-24", "I-6", "i-1", "L-24", "I-18", "I-9", "I-11"]
+      .map((code, index) => [code, ...cases[index].slice(1)]);
+    for (const width of [1040, 940]) {
+      const file = path.join(directory, "gaiolas-i-" + width + (width === 1040 ? ".png" : ".jpg"));
+      const image = sharp(renderTable(letterRows));
+      await (width === 1040 ? image.png() : image.resize({ width }).jpeg({ quality: 72 })).toFile(file);
+      const result = await readRouteImageOcr(file, { maxReadings: 3, fastFirst: true, preferCageCrop: false });
+      const manualCodes = findManualRouteCandidatesFromOcr(result).map(item => item.code).sort();
+      assert.deepEqual(manualCodes, letterRows.map(row => row[0].toUpperCase()).sort());
+      for (const [code, , , , regiao, bairro] of letterRows) {
+        const filter = bairro === "Centro" || code === "I-6" ? { bairro, regiao } : { bairro };
+        const choice = selectPreferredNeighborhoodFromOcr(result, [filter]);
+        assert.equal(choice.detection?.code, code.toUpperCase(), JSON.stringify({ width, code, choice }));
+      }
+    }
   } finally { await shutdownRouteOcrEngine(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
